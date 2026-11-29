@@ -52,32 +52,14 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         self.ai_short_threshold: float = float(
             self.config.get("mm_ai_short_threshold", nfi_params.get("mm_ai_short_threshold", 0.82))
         )
-        self.ai_v4_long_threshold: float = float(
-            self.config.get("mm_ai_v4_long_threshold", nfi_params.get("mm_ai_v4_long_threshold", 0.79))
-        )
-        self.ai_v4_short_threshold: float = float(
-            self.config.get("mm_ai_v4_short_threshold", nfi_params.get("mm_ai_v4_short_threshold", 0.78))
-        )
 
         self.tag_toggles: Dict[str, bool] = {
-            # v13.7 Core proven tags (AI v2 - untouched)
             "801": True,
             "802": True,
             "803": True,
-            # Smart Money v4 tags (independent AI Gatekeeper v4)
-            "811": True,
-            "812": True,
-            "813": True,
-            "814": True,
-            # v13.7 Core short tags (AI v2 - untouched)
             "851": True,
             "852": True,
             "853": True,
-            # Smart Money Short v4 tags (independent AI Gatekeeper v4)
-            "861": True,
-            "862": True,
-            "863": True,
-            "864": True,
         }
         overrides = self.config.get("mm_liquidity_toggles", nfi_params.get("mm_liquidity_toggles", {}))
         if isinstance(overrides, dict):
@@ -85,46 +67,16 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 if str(k) in self.tag_toggles:
                     self.tag_toggles[str(k)] = bool(v)
 
-        self.mm_long_tags: List[str] = [
-            "801_MM_AI", "802_MM_AI", "803_MM_AI",
-            "811_MM_SFP_L", "812_MM_SQZ_L", "813_MM_ABS_L", "814_MM_FLS_L",
-        ]
-        self.mm_short_tags: List[str] = [
-            "851_MM_AI", "852_MM_AI", "853_MM_AI",
-            "861_MM_SFP_S", "862_MM_SQZ_S", "863_MM_DST_S", "864_MM_CAS_S",
-        ]
+        self.mm_long_tags: List[str] = ["801_MM_AI", "802_MM_AI", "803_MM_AI"]
+        self.mm_short_tags: List[str] = ["851_MM_AI", "852_MM_AI", "853_MM_AI"]
         self.all_mm_tags: List[str] = self.mm_long_tags + self.mm_short_tags
 
         self.data_provider = BinanceMMDataProvider()
-        # Engine 1: Exact v13.7 AI v2 models (untouched)
         self.long_ai = self._load_model("user_data/models/mm_long_gatekeeper_v2_500p.pkl")
         self.short_ai = self._load_model("user_data/models/mm_short_gatekeeper_v2_500p.pkl")
-        # Engine 2: Dedicated AI v4 models for 8 Smart Money tags (811-814, 861-864)
-        self.long_ai_v4 = self._load_model("user_data/models/mm_long_gatekeeper_v4_sm.pkl")
-        self.short_ai_v4 = self._load_model("user_data/models/mm_short_gatekeeper_v4_sm.pkl")
 
-        # Anti-correlation cooldown trackers
+        # Anti-correlation cooldown tracker for Long entries (max 2 MM Long entries per 60 minutes)
         self._recent_long_entry_ts: List[float] = []
-        self._recent_sm_long_ts: Optional[float] = None
-        self._recent_sm_short_ts: Optional[float] = None
-
-    def allow_sm_entry(self, tag_str: Optional[str], current_time: datetime, cooldown_sec: float = 1800.0) -> bool:
-        """Global anti-correlation lock: max 1 Smart Money Long / Short entry per 30m across all pairs."""
-        raw = str(tag_str or "")
-        is_sm_long = any(t in raw for t in ("811_MM_", "812_MM_", "813_MM_", "814_MM_"))
-        is_sm_short = any(t in raw for t in ("861_MM_", "862_MM_", "863_MM_", "864_MM_"))
-        if not (is_sm_long or is_sm_short):
-            return True
-        cur_ts = current_time.timestamp()
-        if is_sm_long:
-            if self._recent_sm_long_ts is not None and 0.0 <= (cur_ts - self._recent_sm_long_ts) < cooldown_sec:
-                return False
-            self._recent_sm_long_ts = cur_ts
-            return True
-        if self._recent_sm_short_ts is not None and 0.0 <= (cur_ts - self._recent_sm_short_ts) < cooldown_sec:
-            return False
-        self._recent_sm_short_ts = cur_ts
-        return True
 
     @staticmethod
     def _load_model(path_str: str) -> Optional[dict]:
@@ -144,7 +96,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
     @staticmethod
     def is_mm_tag(tag_str: Optional[str]) -> bool:
         raw = str(tag_str or "")
-        return ("_MM_AI" in raw) or ("_MM_" in raw)
+        return "_MM_AI" in raw
 
     def allow_mm_long_entry(self, current_time: datetime, max_per_hour: int = 2) -> bool:
         ts = current_time.timestamp()
@@ -247,8 +199,6 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         sw_high_24h = df["high"].rolling(288, min_periods=48).max().shift(1)
         df["mm_dist_swing_low_24h"] = ((df["close"] - sw_low_24h) / df["close"].clip(lower=eps)).astype(np.float32)
         df["mm_dist_swing_high_24h"] = ((sw_high_24h - df["close"]) / df["close"].clip(lower=eps)).astype(np.float32)
-        df["mm_prev_sw_low_12h"] = df["low"].rolling(144, min_periods=24).min().shift(1).astype(np.float32)
-        df["mm_prev_sw_high_12h"] = df["high"].rolling(144, min_periods=24).max().shift(1).astype(np.float32)
 
         # 5. Causal 15m & 1h Resampled Features (self-contained, zero extra informative dependency)
         orig_dt = pd.to_datetime(df["date"], utc=True).astype("datetime64[ns, UTC]")
@@ -405,97 +355,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     if pos - last_l_pos < 48:  # 4h cooldown per pair/side (matches 500p simulator)
                         continue
                     last_l_pos = pos
+                    # Restore baseline Long priority order: 801 -> 802 -> 803
                     tag = "801_MM_AI" if c801.at[idx] else ("802_MM_AI" if c802.at[idx] else "803_MM_AI")
-                    df.at[idx, "enter_long"] = 1
-                    df.at[idx, "enter_tag"] = tag
-
-        # =====================================================================
-        # SMART MONEY LONG CANDIDATES (811-814) + Dedicated LightGBM Long AI v4
-        # =====================================================================
-        if self.enable_mm_long and self.long_ai_v4 is not None:
-            sm_l_pre = (
-                has_liq
-                & (df["enter_long"] == 0)
-                & (df["mm_atr_pct"] <= 0.009)
-                & (df["btc_ret_1h"] >= -0.015)
-                & (df["btc_ret_15m"] >= -0.008)
-                & (df["mm_rsi_1h"] >= 20.0)
-            )
-            c811 = (
-                sm_l_pre
-                & self.tag_toggles.get("811", True)
-                & (df["mm_dist_swing_low_24h"] >= -0.006)
-                & (df["mm_dist_swing_low_24h"] <= 0.015)
-                & (df["mm_lower_wick_ratio"] >= 0.40)
-                & (df["mm_rvol"] >= 2.0)
-                & (df["mm_vwap_z_24h"] <= -2.0)
-            )
-            c812 = (
-                sm_l_pre
-                & self.tag_toggles.get("812", True)
-                & ((df["funding_rate_z"] <= -1.2) | (df["funding_rate"] <= -0.00020))
-                & (df["real_taker_buy_ratio"] >= 0.56)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["mm_vwap_z_4h"] >= -0.2)
-                & (df["mm_vwap_z_4h"] <= 1.8)
-            )
-            c813 = (
-                sm_l_pre
-                & self.tag_toggles.get("813", True)
-                & (df["mm_vwap_z_24h"] <= -1.9)
-                & (df["mm_rvol"] >= 1.8)
-                & (df["mm_absorption"] >= 1.9)
-                & (df["whale_trade_size_ratio"] >= 1.15)
-                & (df["real_cvd_div_long"] > 0.025)
-                & (df["real_taker_buy_ratio"] >= 0.48)
-            )
-            c814 = (
-                sm_l_pre
-                & self.tag_toggles.get("814", True)
-                & ((df["oi_chg_1h"] <= -0.025) | (df["oi_chg_15m"] <= -0.015) | df["oi_chg_1h"].isna())
-                & (df["mm_vwap_z_24h"] <= -2.0)
-                & (df["mm_rsi_15m"] <= 35.0)
-                & (df["real_taker_buy_ratio"] >= 0.50)
-                & (df["mm_lower_wick_ratio"] >= 0.30)
-                & (df["mm_rvol"] >= 2.0)
-            )
-
-            sm_l_cand = df.index[c811 | c812 | c813 | c814]
-            if len(sm_l_cand) > 0:
-                if is_live_mode and (df.index[-1] in sm_l_cand) and pair:
-                    snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[df.index[-1], "mm_quote_vol_1h"]))
-                    for k, v in snap.items():
-                        if k in df.columns and not np.isnan(v):
-                            df.at[df.index[-1], k] = np.float32(v)
-
-                setup_arr = np.where(
-                    c811.loc[sm_l_cand], 0.0,
-                    np.where(c812.loc[sm_l_cand], 1.0, np.where(c813.loc[sm_l_cand], 2.0, 3.0)),
-                ).astype(np.float32)
-                df.loc[sm_l_cand, "mm_setup_type"] = setup_arr
-
-                feats = self.long_ai_v4["features"]
-                probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
-                # High-precision calibrated thresholds (OOS WR > 90% target)
-                req_th = np.where(
-                    setup_arr == 0.0, 0.81,
-                    np.where(setup_arr == 1.0, 0.72, 0.80),
-                )
-                passed_idx = sm_l_cand[probs >= req_th]
-                last_sm_l_pos = -1000
-                for idx in passed_idx:
-                    pos = int(df.index.get_loc(idx))
-                    if pos - last_sm_l_pos < 48:
-                        continue
-                    last_sm_l_pos = pos
-                    if c811.at[idx]:
-                        tag = "811_MM_SFP_L"
-                    elif c812.at[idx]:
-                        tag = "812_MM_SQZ_L"
-                    elif c813.at[idx]:
-                        tag = "813_MM_ABS_L"
-                    else:
-                        tag = "814_MM_FLS_L"
                     df.at[idx, "enter_long"] = 1
                     df.at[idx, "enter_tag"] = tag
 
@@ -563,96 +424,6 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.at[idx, "enter_short"] = 1
                     df.at[idx, "enter_tag"] = tag
 
-        # =====================================================================
-        # SMART MONEY SHORT CANDIDATES (861-864) + Dedicated LightGBM Short AI v4
-        # =====================================================================
-        if self.enable_mm_short and self.short_ai_v4 is not None:
-            sm_s_pre = (
-                has_liq
-                & (df["enter_short"] == 0)
-                & (df["enter_long"] == 0)
-                & (df["mm_atr_pct"] <= 0.010)
-                & (df["btc_ret_1h"] <= 0.018)
-                & (df["btc_ret_15m"] <= 0.008)
-                & (df["mm_rsi_1h"] <= 74.0)
-            )
-            c861 = (
-                sm_s_pre
-                & self.tag_toggles.get("861", True)
-                & (df["mm_dist_swing_high_24h"] >= -0.006)
-                & (df["mm_dist_swing_high_24h"] <= 0.015)
-                & (df["mm_upper_wick_ratio"] >= 0.40)
-                & (df["mm_rvol"] >= 2.0)
-                & (df["mm_vwap_z_24h"] >= 2.0)
-                & (df["mm_dist_ema200_1h"] <= 0.03)
-            )
-            c862 = (
-                sm_s_pre
-                & self.tag_toggles.get("862", True)
-                & ((df["funding_rate_z"] >= 1.1) | (df["funding_rate"] >= 0.00025))
-                & (df["mm_vwap_z_24h"] >= 1.7)
-                & (df["mm_rsi_15m"] >= 62.0)
-                & (df["real_taker_buy_ratio"] <= 0.44)
-                & (df["mm_rvol"] >= 1.6)
-            )
-            c863 = (
-                sm_s_pre
-                & self.tag_toggles.get("863", True)
-                & (df["mm_vwap_z_24h"] >= 1.9)
-                & (df["mm_rvol"] >= 1.8)
-                & (df["mm_absorption"] >= 1.9)
-                & (df["whale_trade_size_ratio"] >= 1.15)
-                & (df["real_cvd_div_short"] > 0.025)
-                & (df["mm_dist_ema200_1h"] <= 0.03)
-                & (df["real_taker_buy_ratio"] <= 0.46)
-            )
-            c864 = (
-                sm_s_pre
-                & self.tag_toggles.get("864", True)
-                & (df["mm_vwap_z_4h"] >= -2.2)
-                & (df["mm_vwap_z_4h"] <= 0.0)
-                & (df["real_taker_buy_ratio"] <= 0.40)
-                & (df["real_taker_delta_norm"] <= -0.35)
-                & (df["mm_rvol"] >= 1.8)
-                & (df["btc_ret_15m"] <= -0.002)
-            )
-
-            sm_s_cand = df.index[c861 | c862 | c863 | c864]
-            if len(sm_s_cand) > 0:
-                if is_live_mode and (df.index[-1] in sm_s_cand) and pair:
-                    snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[df.index[-1], "mm_quote_vol_1h"]))
-                    for k, v in snap.items():
-                        if k in df.columns and not np.isnan(v):
-                            df.at[df.index[-1], k] = np.float32(v)
-
-                setup_arr = np.where(
-                    c861.loc[sm_s_cand], 0.0,
-                    np.where(c862.loc[sm_s_cand], 1.0, np.where(c863.loc[sm_s_cand], 2.0, 3.0)),
-                ).astype(np.float32)
-                df.loc[sm_s_cand, "mm_setup_type"] = setup_arr
-
-                feats = self.short_ai_v4["features"]
-                probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
-                # High-precision calibrated thresholds (OOS WR > 90% target)
-                req_th = np.where(setup_arr == 0.0, 0.81, 0.80)
-                passed_idx = sm_s_cand[probs >= req_th]
-                last_sm_s_pos = -1000
-                for idx in passed_idx:
-                    pos = int(df.index.get_loc(idx))
-                    if pos - last_sm_s_pos < 48:
-                        continue
-                    last_sm_s_pos = pos
-                    if c861.at[idx]:
-                        tag = "861_MM_SFP_S"
-                    elif c862.at[idx]:
-                        tag = "862_MM_SQZ_S"
-                    elif c863.at[idx]:
-                        tag = "863_MM_DST_S"
-                    else:
-                        tag = "864_MM_CAS_S"
-                    df.at[idx, "enter_short"] = 1
-                    df.at[idx, "enter_tag"] = tag
-
         # Free temporary MM/OI feature columns after scoring (keep only mm_vwap_4h for custom_exit)
         drop_cols = [
             c for c in df.columns
@@ -699,78 +470,6 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         is_opt_short = trade.is_short and (("852_MM_AI" in orig_tag) or ("853_MM_AI" in orig_tag))
         is_opt_801 = (not trade.is_short) and ("801_MM_AI" in orig_tag)
         is_opt_803 = (not trade.is_short) and ("803_MM_AI" in orig_tag)
-        is_sm_momentum = any(t in orig_tag for t in ("812_MM_SQZ_L", "862_MM_SQZ_S", "864_MM_CAS_S"))
-        is_sm_sfp = any(t in orig_tag for t in ("811_MM_SFP_L", "861_MM_SFP_S"))
-        is_sm_abs = any(t in orig_tag for t in ("813_MM_ABS_L", "814_MM_FLS_L", "863_MM_DST_S"))
-
-        if is_sm_momentum:
-            if mfe_roe >= 0.40 and current_profit <= mfe_roe - 0.07 and current_profit >= 0.30:
-                return f"exit_mm_sm_trail_t4 ( {orig_tag})"
-            if mfe_roe >= 0.25 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.17:
-                return f"exit_mm_sm_trail_t3 ( {orig_tag})"
-            if mfe_roe >= 0.14 and current_profit <= 0.095 and current_profit >= 0.080:
-                return f"exit_mm_sm_trail_t2 ( {orig_tag})"
-            if mfe_roe >= 0.09 and current_profit <= 0.062 and current_profit >= 0.052:
-                return f"exit_mm_sm_trail_t1 ( {orig_tag})"
-            if current_profit <= -0.16:
-                return f"exit_mm_sm_hard_sl ( {orig_tag})"
-            if dur_hours >= 24.0 and current_profit < 0.02:
-                return f"exit_mm_sm_timestop_24h ( {orig_tag})"
-            if dur_hours >= 48.0:
-                return f"exit_mm_sm_max_48h ( {orig_tag})"
-            return None
-
-        if is_sm_sfp:
-            if mfe_roe >= 0.25 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.18:
-                return f"exit_mm_sfp_trail_t3 ( {orig_tag})"
-            if mfe_roe >= 0.14 and current_profit <= 0.100 and current_profit >= 0.085:
-                return f"exit_mm_sfp_trail_t2 ( {orig_tag})"
-            if mfe_roe >= 0.085 and current_profit <= 0.060 and current_profit >= 0.048:
-                return f"exit_mm_sfp_trail_t1 ( {orig_tag})"
-            if current_profit >= 0.060 and dp is not None:
-                df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
-                if len(df_pair) > 0:
-                    rows = df_pair.loc[df_pair["date"] <= current_time]
-                    if len(rows) > 0:
-                        vw = rows.iloc[-1].get("mm_vwap_4h", np.nan)
-                        if vw is not None and not np.isnan(float(vw)):
-                            if (not trade.is_short) and current_rate >= float(vw):
-                                return f"exit_mm_vwap_reversion ( {orig_tag})"
-                            if trade.is_short and current_rate <= float(vw):
-                                return f"exit_mm_vwap_reversion ( {orig_tag})"
-            if current_profit <= -0.16:
-                return f"exit_mm_sfp_hard_sl ( {orig_tag})"
-            if dur_hours >= 24.0 and current_profit < 0.02:
-                return f"exit_mm_sfp_timestop_24h ( {orig_tag})"
-            if dur_hours >= 48.0:
-                return f"exit_mm_sfp_max_48h ( {orig_tag})"
-            return None
-
-        if is_sm_abs:
-            if mfe_roe >= 0.28 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.20:
-                return f"exit_mm_abs_trail_t3 ( {orig_tag})"
-            if mfe_roe >= 0.18 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.12:
-                return f"exit_mm_abs_trail_t2 ( {orig_tag})"
-            if mfe_roe >= 0.11 and current_profit <= 0.080 and current_profit >= 0.065:
-                return f"exit_mm_abs_trail_t1 ( {orig_tag})"
-            if mfe_roe >= 0.078 and current_profit <= 0.058 and current_profit >= 0.045:
-                return f"exit_mm_abs_mfe_protect ( {orig_tag})"
-            if current_profit >= 0.065 and dp is not None:
-                df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
-                if len(df_pair) > 0:
-                    rows = df_pair.loc[df_pair["date"] <= current_time]
-                    if len(rows) > 0:
-                        vw = rows.iloc[-1].get("mm_vwap_4h", np.nan)
-                        if vw is not None and not np.isnan(float(vw)):
-                            if (not trade.is_short) and current_rate >= float(vw):
-                                return f"exit_mm_vwap_reversion ( {orig_tag})"
-                            if trade.is_short and current_rate <= float(vw):
-                                return f"exit_mm_vwap_reversion ( {orig_tag})"
-            if current_profit <= -0.16:
-                return f"exit_mm_abs_hard_sl ( {orig_tag})"
-            if dur_hours >= 48.0:
-                return f"exit_mm_abs_max_48h ( {orig_tag})"
-            return None
 
         if is_opt_short:
             # 1. Short Exit v2 Adaptive Trailing Profit Lock (higher AvgWin, avoids +2.8% choke)
