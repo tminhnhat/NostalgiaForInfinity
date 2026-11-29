@@ -397,20 +397,20 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             c811 = (
                 sm_l_pre
                 & self.tag_toggles.get("811", True)
-                & (df["mm_dist_swing_low_24h"] >= -0.008)
-                & (df["mm_dist_swing_low_24h"] <= 0.020)
-                & (df["mm_lower_wick_ratio"] >= 0.32)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["mm_vwap_z_24h"] <= -1.4)
+                & (df["mm_dist_swing_low_24h"] >= -0.006)
+                & (df["mm_dist_swing_low_24h"] <= 0.015)
+                & (df["mm_lower_wick_ratio"] >= 0.40)
+                & (df["mm_rvol"] >= 2.0)
+                & (df["mm_vwap_z_24h"] <= -2.0)
             )
             c812 = (
                 sm_l_pre
                 & self.tag_toggles.get("812", True)
-                & ((df["funding_rate_z"] <= -1.0) | (df["funding_rate"] <= -0.00015))
+                & ((df["funding_rate_z"] <= -1.2) | (df["funding_rate"] <= -0.00020))
                 & (df["real_taker_buy_ratio"] >= 0.56)
-                & (df["mm_rvol"] >= 1.6)
-                & (df["mm_vwap_z_4h"] >= -0.3)
-                & (df["mm_vwap_z_4h"] <= 2.0)
+                & (df["mm_rvol"] >= 1.7)
+                & (df["mm_vwap_z_4h"] >= -0.2)
+                & (df["mm_vwap_z_4h"] <= 1.8)
             )
             c813 = (
                 sm_l_pre
@@ -424,11 +424,12 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             c814 = (
                 sm_l_pre
                 & self.tag_toggles.get("814", True)
-                & (df["mm_vwap_z_24h"] <= -1.8)
-                & (df["mm_rsi_15m"] <= 36.0)
+                & ((df["oi_chg_1h"] <= -0.025) | (df["oi_chg_15m"] <= -0.015) | df["oi_chg_1h"].isna())
+                & (df["mm_vwap_z_24h"] <= -2.0)
+                & (df["mm_rsi_15m"] <= 35.0)
                 & (df["real_taker_buy_ratio"] >= 0.50)
-                & (df["mm_lower_wick_ratio"] >= 0.28)
-                & (df["mm_rvol"] >= 1.8)
+                & (df["mm_lower_wick_ratio"] >= 0.30)
+                & (df["mm_rvol"] >= 2.0)
             )
 
             sm_l_cand = df.index[c811 | c812 | c813 | c814]
@@ -439,14 +440,20 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                         if k in df.columns and not np.isnan(v):
                             df.at[df.index[-1], k] = np.float32(v)
 
-                df.loc[sm_l_cand, "mm_setup_type"] = np.where(
+                setup_arr = np.where(
                     c811.loc[sm_l_cand], 0.0,
                     np.where(c812.loc[sm_l_cand], 1.0, np.where(c813.loc[sm_l_cand], 2.0, 3.0)),
                 ).astype(np.float32)
+                df.loc[sm_l_cand, "mm_setup_type"] = setup_arr
 
                 feats = self.long_ai_v4["features"]
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
-                passed_idx = sm_l_cand[probs >= self.ai_v4_long_threshold]
+                # Per-archetype threshold: 811 SFP requires >=0.81, 812 SQZ >=0.72, 813 ABS >=0.79, 814 FLS >=0.80
+                req_th = np.where(
+                    setup_arr == 0.0, 0.81,
+                    np.where(setup_arr == 1.0, 0.72, np.where(setup_arr == 2.0, self.ai_v4_long_threshold, 0.80)),
+                )
+                passed_idx = sm_l_cand[probs >= req_th]
                 last_sm_l_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
@@ -536,11 +543,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             c861 = (
                 sm_s_pre
                 & self.tag_toggles.get("861", True)
-                & (df["mm_dist_swing_high_24h"] >= -0.008)
-                & (df["mm_dist_swing_high_24h"] <= 0.020)
-                & (df["mm_upper_wick_ratio"] >= 0.32)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["mm_vwap_z_24h"] >= 1.4)
+                & (df["mm_dist_swing_high_24h"] >= -0.006)
+                & (df["mm_dist_swing_high_24h"] <= 0.015)
+                & (df["mm_upper_wick_ratio"] >= 0.40)
+                & (df["mm_rvol"] >= 2.0)
+                & (df["mm_vwap_z_24h"] >= 2.0)
             )
             c862 = (
                 sm_s_pre
@@ -579,14 +586,17 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                         if k in df.columns and not np.isnan(v):
                             df.at[df.index[-1], k] = np.float32(v)
 
-                df.loc[sm_s_cand, "mm_setup_type"] = np.where(
+                setup_arr = np.where(
                     c861.loc[sm_s_cand], 0.0,
                     np.where(c862.loc[sm_s_cand], 1.0, np.where(c863.loc[sm_s_cand], 2.0, 3.0)),
                 ).astype(np.float32)
+                df.loc[sm_s_cand, "mm_setup_type"] = setup_arr
 
                 feats = self.short_ai_v4["features"]
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
-                passed_idx = sm_s_cand[probs >= self.ai_v4_short_threshold]
+                # Require higher conviction (>=0.81) on 861 SFP; keep 0.78 on 862/863/864
+                req_th = np.where(setup_arr == 0.0, 0.81, self.ai_v4_short_threshold)
+                passed_idx = sm_s_cand[probs >= req_th]
                 last_sm_s_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
