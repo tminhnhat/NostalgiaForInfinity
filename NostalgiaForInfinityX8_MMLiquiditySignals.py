@@ -103,8 +103,28 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         self.long_ai_v4 = self._load_model("user_data/models/mm_long_gatekeeper_v4_sm.pkl")
         self.short_ai_v4 = self._load_model("user_data/models/mm_short_gatekeeper_v4_sm.pkl")
 
-        # Anti-correlation cooldown tracker for Long entries (max 2 MM Long entries per 60 minutes)
+        # Anti-correlation cooldown trackers
         self._recent_long_entry_ts: List[float] = []
+        self._recent_sm_long_ts: Optional[float] = None
+        self._recent_sm_short_ts: Optional[float] = None
+
+    def allow_sm_entry(self, tag_str: Optional[str], current_time: datetime, cooldown_sec: float = 1800.0) -> bool:
+        """Global anti-correlation lock: max 1 Smart Money Long / Short entry per 30m across all pairs."""
+        raw = str(tag_str or "")
+        is_sm_long = any(t in raw for t in ("811_MM_", "812_MM_", "813_MM_", "814_MM_"))
+        is_sm_short = any(t in raw for t in ("861_MM_", "862_MM_", "863_MM_", "864_MM_"))
+        if not (is_sm_long or is_sm_short):
+            return True
+        cur_ts = current_time.timestamp()
+        if is_sm_long:
+            if self._recent_sm_long_ts is not None and 0.0 <= (cur_ts - self._recent_sm_long_ts) < cooldown_sec:
+                return False
+            self._recent_sm_long_ts = cur_ts
+            return True
+        if self._recent_sm_short_ts is not None and 0.0 <= (cur_ts - self._recent_sm_short_ts) < cooldown_sec:
+            return False
+        self._recent_sm_short_ts = cur_ts
+        return True
 
     @staticmethod
     def _load_model(path_str: str) -> Optional[dict]:
@@ -393,7 +413,14 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         # SMART MONEY LONG CANDIDATES (811-814) + Dedicated LightGBM Long AI v4
         # =====================================================================
         if self.enable_mm_long and self.long_ai_v4 is not None:
-            sm_l_pre = has_liq & (df["enter_long"] == 0)
+            sm_l_pre = (
+                has_liq
+                & (df["enter_long"] == 0)
+                & (df["mm_atr_pct"] <= 0.009)
+                & (df["btc_ret_1h"] >= -0.015)
+                & (df["btc_ret_15m"] >= -0.008)
+                & (df["mm_rsi_1h"] >= 20.0)
+            )
             c811 = (
                 sm_l_pre
                 & self.tag_toggles.get("811", True)
@@ -415,11 +442,12 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             c813 = (
                 sm_l_pre
                 & self.tag_toggles.get("813", True)
-                & (df["mm_vwap_z_24h"] <= -1.5)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["mm_absorption"] >= 1.8)
-                & (df["whale_trade_size_ratio"] >= 1.10)
-                & (df["real_cvd_div_long"] > 0.02)
+                & (df["mm_vwap_z_24h"] <= -1.9)
+                & (df["mm_rvol"] >= 1.8)
+                & (df["mm_absorption"] >= 1.9)
+                & (df["whale_trade_size_ratio"] >= 1.15)
+                & (df["real_cvd_div_long"] > 0.025)
+                & (df["real_taker_buy_ratio"] >= 0.48)
             )
             c814 = (
                 sm_l_pre
@@ -448,10 +476,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
                 feats = self.long_ai_v4["features"]
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
-                # Per-archetype threshold: 811 SFP requires >=0.81, 812 SQZ >=0.72, 813 ABS >=0.79, 814 FLS >=0.80
+                # High-precision calibrated thresholds (OOS WR > 90% target)
                 req_th = np.where(
                     setup_arr == 0.0, 0.81,
-                    np.where(setup_arr == 1.0, 0.72, np.where(setup_arr == 2.0, self.ai_v4_long_threshold, 0.80)),
+                    np.where(setup_arr == 1.0, 0.72, 0.80),
                 )
                 passed_idx = sm_l_cand[probs >= req_th]
                 last_sm_l_pos = -1000
@@ -539,7 +567,15 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         # SMART MONEY SHORT CANDIDATES (861-864) + Dedicated LightGBM Short AI v4
         # =====================================================================
         if self.enable_mm_short and self.short_ai_v4 is not None:
-            sm_s_pre = has_liq & (df["enter_short"] == 0) & (df["enter_long"] == 0)
+            sm_s_pre = (
+                has_liq
+                & (df["enter_short"] == 0)
+                & (df["enter_long"] == 0)
+                & (df["mm_atr_pct"] <= 0.010)
+                & (df["btc_ret_1h"] <= 0.018)
+                & (df["btc_ret_15m"] <= 0.008)
+                & (df["mm_rsi_1h"] <= 74.0)
+            )
             c861 = (
                 sm_s_pre
                 & self.tag_toggles.get("861", True)
@@ -548,34 +584,37 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_upper_wick_ratio"] >= 0.40)
                 & (df["mm_rvol"] >= 2.0)
                 & (df["mm_vwap_z_24h"] >= 2.0)
+                & (df["mm_dist_ema200_1h"] <= 0.03)
             )
             c862 = (
                 sm_s_pre
                 & self.tag_toggles.get("862", True)
-                & ((df["funding_rate_z"] >= 1.0) | (df["funding_rate"] >= 0.00020))
-                & (df["mm_vwap_z_24h"] >= 1.4)
-                & (df["mm_rsi_15m"] >= 60.0)
+                & ((df["funding_rate_z"] >= 1.1) | (df["funding_rate"] >= 0.00025))
+                & (df["mm_vwap_z_24h"] >= 1.7)
+                & (df["mm_rsi_15m"] >= 62.0)
                 & (df["real_taker_buy_ratio"] <= 0.44)
                 & (df["mm_rvol"] >= 1.6)
             )
             c863 = (
                 sm_s_pre
                 & self.tag_toggles.get("863", True)
-                & (df["mm_vwap_z_24h"] >= 1.5)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["mm_absorption"] >= 1.8)
-                & (df["whale_trade_size_ratio"] >= 1.10)
-                & (df["real_cvd_div_short"] > 0.02)
+                & (df["mm_vwap_z_24h"] >= 1.9)
+                & (df["mm_rvol"] >= 1.8)
+                & (df["mm_absorption"] >= 1.9)
+                & (df["whale_trade_size_ratio"] >= 1.15)
+                & (df["real_cvd_div_short"] > 0.025)
+                & (df["mm_dist_ema200_1h"] <= 0.03)
+                & (df["real_taker_buy_ratio"] <= 0.46)
             )
             c864 = (
                 sm_s_pre
                 & self.tag_toggles.get("864", True)
                 & (df["mm_vwap_z_4h"] >= -2.2)
-                & (df["mm_vwap_z_4h"] <= 0.2)
-                & (df["real_taker_buy_ratio"] <= 0.42)
-                & (df["real_taker_delta_norm"] <= -0.30)
-                & (df["mm_rvol"] >= 1.7)
-                & (df["btc_ret_15m"] <= 0.0)
+                & (df["mm_vwap_z_4h"] <= 0.0)
+                & (df["real_taker_buy_ratio"] <= 0.40)
+                & (df["real_taker_delta_norm"] <= -0.35)
+                & (df["mm_rvol"] >= 1.8)
+                & (df["btc_ret_15m"] <= -0.002)
             )
 
             sm_s_cand = df.index[c861 | c862 | c863 | c864]
@@ -594,8 +633,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
                 feats = self.short_ai_v4["features"]
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
-                # Require higher conviction (>=0.81) on 861 SFP; keep 0.78 on 862/863/864
-                req_th = np.where(setup_arr == 0.0, 0.81, self.ai_v4_short_threshold)
+                # High-precision calibrated thresholds (OOS WR > 90% target)
+                req_th = np.where(setup_arr == 0.0, 0.81, 0.80)
                 passed_idx = sm_s_cand[probs >= req_th]
                 last_sm_s_pos = -1000
                 for idx in passed_idx:

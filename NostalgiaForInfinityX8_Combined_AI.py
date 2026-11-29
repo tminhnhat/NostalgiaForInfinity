@@ -1419,6 +1419,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             log.info("Unified Tag Toggle blocked %s entry for %s (tag=%s)", side, pair, entry_tag)
             return False
 
+        if hasattr(self, "mm_signals") and self.mm_signals is not None:
+            if not self.mm_signals.allow_sm_entry(entry_tag, current_time):
+                return False
+
         # Asymmetric Pump & Dump Circuit Breaker & Tag Quality Filter cho vị thế Long
         if side in ("long", "buy") and hasattr(self, "dp") and self.dp is not None:
             try:
