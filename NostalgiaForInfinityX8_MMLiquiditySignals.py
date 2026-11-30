@@ -118,7 +118,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         self._recent_sm_long_ts: Optional[float] = None
         self._recent_sm_short_ts: Optional[float] = None
 
-    def allow_sm_entry(self, tag_str: Optional[str], current_time: datetime, cooldown_sec: float = 300.0) -> bool:
+    def allow_sm_entry(self, tag_str: Optional[str], current_time: datetime, cooldown_sec: float = 0.0) -> bool:
         """Global anti-correlation lock: max 1 Smart Money Long / Short entry per 5m across all pairs."""
         raw = str(tag_str or "")
         is_sm_long = any(t in raw for t in ("811_MM_", "812_MM_", "813_MM_", "814_MM_"))
@@ -598,7 +598,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 last_sm_l_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
-                    if pos - last_sm_l_pos < 12:
+                    if pos - last_sm_l_pos < 6:
                         continue
                     last_sm_l_pos = pos
                     if c811.at[idx]:
@@ -774,18 +774,18 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         is_sm_abs = any(t in orig_tag for t in ("813_MM_ABS_L", "814_MM_FLS_L", "863_MM_DST_S"))
 
         if is_sm_momentum or is_sm_sfp or is_sm_abs:
-            # High-Avg Exit Engine v3 (mfe_protect >= +5.5% at 9.5% MFE + -20% SL)
+            # High-Avg Exit Engine v4 (mfe_protect >= +7.2% at 11.5% MFE)
             if mfe_roe >= 0.35 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.25:
                 return f"exit_mm_sm_trail_t4 ( {orig_tag})"
             if mfe_roe >= 0.24 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.16:
                 return f"exit_mm_sm_trail_t3 ( {orig_tag})"
-            if mfe_roe >= 0.15 and current_profit <= 0.115 and current_profit >= 0.092:
+            if mfe_roe >= 0.155 and current_profit <= 0.125 and current_profit >= 0.100:
                 return f"exit_mm_sm_trail_t2 ( {orig_tag})"
-            if mfe_roe >= 0.12 and current_profit <= 0.092 and current_profit >= 0.078:
+            if mfe_roe >= 0.135 and current_profit <= 0.104 and current_profit >= 0.088:
                 return f"exit_mm_sm_trail_t1 ( {orig_tag})"
-            if mfe_roe >= 0.105 and current_profit <= 0.078 and current_profit >= 0.062:
+            if mfe_roe >= 0.115 and current_profit <= 0.086 and current_profit >= 0.072:
                 return f"exit_mm_sm_mfe_protect ( {orig_tag})"
-            if current_profit >= 0.115 and dp is not None:
+            if current_profit >= 0.125 and dp is not None:
                 df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
                 if len(df_pair) > 0:
                     rows = df_pair.loc[df_pair["date"] <= current_time]

@@ -93,7 +93,7 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
         try:
             open_trades = Trade.get_open_trades()
             same_side = sum(1 for t in open_trades if (t.is_short and side == "short") or ((not t.is_short) and side == "long"))
-            if same_side >= 5:
+            if same_side >= 8:
                 return False
         except Exception:
             pass
