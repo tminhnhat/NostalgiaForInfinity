@@ -25,7 +25,7 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
     can_short = True
     startup_candle_count = 300
 
-    stoploss = -0.80
+    stoploss = -0.26
     minimal_roi = {"0": 10.0}
     use_exit_signal = True
     process_only_new_candles = True
@@ -90,6 +90,13 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
         side: str,
         **kwargs,
     ) -> bool:
+        try:
+            open_trades = Trade.get_open_trades()
+            same_side = sum(1 for t in open_trades if (t.is_short and side == "short") or ((not t.is_short) and side == "long"))
+            if same_side >= 5:
+                return False
+        except Exception:
+            pass
         return self.mm_signals.allow_sm_entry(entry_tag, current_time)
 
     def custom_exit(
