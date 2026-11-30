@@ -382,8 +382,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (sqz_fund_ok | sqz_proxy_ok)
             & (df["real_taker_buy_ratio"] >= 0.54)
             & (df["mm_rvol"] >= 1.4)
-            & (df["mm_vwap_z_4h"] >= -0.4)
-            & (df["mm_vwap_z_4h"] <= 1.8)
+            & (df["mm_vwap_z_24h"] <= -1.2)
+            & (df["mm_rsi_15m"] <= 45.0)
+            & (df["mm_vwap_z_4h"] >= -0.8)
+            & (df["mm_vwap_z_4h"] <= 1.2)
         )
         whale_ok_l = (df["whale_trade_size_ratio"] >= 1.15) | ((~has_whale) & (df["mm_absorption"] >= 1.8))
         c813 = (
@@ -432,7 +434,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_upper_wick_ratio"] >= 0.30)
             & (df["mm_rvol"] >= 1.5)
             & (df["mm_vwap_z_24h"] >= 1.6)
-            & (df["mm_dist_ema200_1h"] <= 0.0)
+            & (df["mm_dist_ema200_1h"] <= -0.03)
         )
         sqz_fund_s_ok = (df["funding_rate_z"] >= 1.0) | (df["funding_rate"] >= 0.00020)
         sqz_proxy_s_ok = (~has_funding) & (df["mm_vwap_z_24h"] >= 1.7) & (df["real_cvd_12_norm"] <= -0.04)
@@ -444,7 +446,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_rsi_15m"] >= 62.0)
             & (df["real_taker_buy_ratio"] <= 0.44)
             & (df["mm_rvol"] >= 1.5)
-            & (df["mm_dist_ema200_1h"] <= 0.0)
+            & (df["mm_dist_ema200_1h"] <= -0.03)
         )
         whale_ok_s = (df["whale_trade_size_ratio"] >= 1.15) | ((~has_whale) & (df["mm_absorption"] >= 1.8))
         c863 = (
@@ -455,7 +457,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_absorption"] >= 1.7)
             & whale_ok_s
             & (df["real_cvd_div_short"] > 0.020)
-            & (df["mm_dist_ema200_1h"] <= 0.0)
+            & (df["mm_dist_ema200_1h"] <= -0.03)
             & (df["real_taker_buy_ratio"] <= 0.46)
         )
         c864 = (
@@ -467,6 +469,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["real_taker_delta_norm"] <= -0.25)
             & (df["mm_rvol"] >= 1.5)
             & (df["btc_ret_15m"] <= -0.001)
+            & (df["btc_ret_1h"] <= -0.008)
+            & (df["btc_ret_24h"] <= -0.015)
+            & (df["mm_dist_ema200_1h"] <= -0.01)
+            & (df["mm_rsi_1h"] <= 50.0)
         )
         return c861, c862, c863, c864
 
