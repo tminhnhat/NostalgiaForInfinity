@@ -360,8 +360,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             has_liq
             & (df["mm_atr_pct"] >= 0.0025)
             & (df["mm_atr_pct"] <= 0.012)
-            & (df["btc_ret_1h"] >= -0.022)
-            & (df["btc_ret_15m"] >= -0.010)
+            & (df["btc_ret_1h"] >= -0.017)
+            & (df["btc_ret_15m"] >= -0.009)
             & (df["mm_rsi_1h"] >= 18.0)
         )
         c811 = (
@@ -380,24 +380,24 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             sm_l_pre
             & toggles.get("812", True)
             & (sqz_fund_ok | sqz_proxy_ok)
-            & (df["real_taker_buy_ratio"] >= 0.54)
-            & (df["mm_rvol"] >= 1.4)
-            & (df["mm_atr_pct"] >= 0.005)
-            & (df["mm_vwap_z_24h"] <= -1.2)
-            & (df["mm_rsi_15m"] <= 42.0)
-            & (df["btc_ret_1h"] >= -0.003)
-            & (df["mm_vwap_z_4h"] >= -0.8)
+            & (df["real_taker_buy_ratio"] >= 0.53)
+            & (df["mm_rvol"] >= 1.3)
+            & (df["mm_atr_pct"] >= 0.004)
+            & (df["mm_vwap_z_24h"] <= -1.1)
+            & (df["mm_rsi_15m"] <= 44.0)
+            & (df["btc_ret_1h"] >= -0.008)
+            & (df["mm_vwap_z_4h"] >= -1.0)
             & (df["mm_vwap_z_4h"] <= 1.2)
         )
-        whale_ok_l = (df["whale_trade_size_ratio"] >= 1.15) | ((~has_whale) & (df["mm_absorption"] >= 1.8))
+        whale_ok_l = (df["whale_trade_size_ratio"] >= 1.13) | ((~has_whale) & (df["mm_absorption"] >= 1.7))
         c813 = (
             sm_l_pre
             & toggles.get("813", True)
-            & (df["mm_vwap_z_24h"] <= -1.4)
-            & (df["mm_rvol"] >= 1.5)
-            & (df["mm_absorption"] >= 1.6)
+            & (df["mm_vwap_z_24h"] <= -1.35)
+            & (df["mm_rvol"] >= 1.40)
+            & (df["mm_absorption"] >= 1.50)
             & whale_ok_l
-            & (df["real_cvd_div_long"] > 0.015)
+            & (df["real_cvd_div_long"] > 0.012)
             & (df["real_taker_buy_ratio"] >= 0.45)
         )
         c814 = (
@@ -470,8 +470,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_vwap_z_4h"] >= -2.5)
             & (df["mm_vwap_z_4h"] <= 0.2)
             & (df["real_taker_buy_ratio"] <= 0.43)
-            & (df["real_taker_delta_norm"] <= -0.25)
-            & (df["mm_rvol"] >= 1.5)
+            & (df["real_taker_delta_norm"] <= -0.22)
+            & (df["mm_rvol"] >= 1.35)
             & (df["btc_ret_15m"] <= -0.001)
             & (df["btc_ret_1h"] <= -0.008)
             & (df["btc_ret_24h"] <= -0.015)
@@ -789,11 +789,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 return f"exit_mm_sm_trail_t4 ( {orig_tag})"
             if mfe_roe >= 0.24 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.16:
                 return f"exit_mm_sm_trail_t3 ( {orig_tag})"
-            if mfe_roe >= 0.155 and current_profit <= 0.125 and current_profit >= 0.100:
+            if mfe_roe >= 0.165 and current_profit <= 0.130 and current_profit >= 0.105:
                 return f"exit_mm_sm_trail_t2 ( {orig_tag})"
-            if mfe_roe >= 0.135 and current_profit <= 0.104 and current_profit >= 0.088:
+            if mfe_roe >= 0.140 and current_profit <= 0.108 and current_profit >= 0.092:
                 return f"exit_mm_sm_trail_t1 ( {orig_tag})"
-            if mfe_roe >= 0.115 and current_profit <= 0.086 and current_profit >= 0.072:
+            if mfe_roe >= 0.123 and current_profit <= 0.092 and current_profit >= 0.078:
                 return f"exit_mm_sm_mfe_protect ( {orig_tag})"
             if current_profit >= 0.125 and dp is not None:
                 df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
@@ -809,8 +809,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             hard_sl = -0.22 if trade.is_short else -0.26
             if current_profit <= hard_sl:
                 return f"exit_mm_sm_hard_sl ( {orig_tag})"
-            if dur_hours >= 24.0 and current_profit <= -0.04:
-                return f"exit_mm_sm_timestop_24h ( {orig_tag})"
+            if dur_hours >= 18.0 and current_profit <= -0.05:
+                return f"exit_mm_sm_timestop_18h ( {orig_tag})"
             if dur_hours >= 48.0:
                 return f"exit_mm_sm_max_48h ( {orig_tag})"
             return None

@@ -102,11 +102,11 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
         try:
             open_trades = Trade.get_open_trades()
             same_side = sum(1 for t in open_trades if (t.is_short and side == "short") or ((not t.is_short) and side == "long"))
-            if same_side >= 5:
+            if same_side >= 7:
                 return False
         except Exception:
             pass
-        return self.mm_signals.allow_sm_entry(entry_tag, current_time)
+        return self.mm_signals.allow_sm_entry(entry_tag, current_time, cooldown_sec=0.0)
 
     def custom_exit(
         self,

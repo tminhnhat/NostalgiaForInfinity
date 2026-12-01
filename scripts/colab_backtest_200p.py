@@ -10,11 +10,13 @@ import time
 R2_ENDPOINT = "https://a52481108c8613c521b7670d797d8848.r2.cloudflarestorage.com"
 R2_BUCKET = "goclaw-data"
 R2_KEY = "botx8_cache/bt200_bundle.tar.gz"
+R2_PATCH_KEY = "botx8_cache/bt200_patch.tar.gz"
 R2_ACCESS_KEY = "0da5c6eb0ad37511c20061f4217197f0"
 R2_SECRET_KEY = "aeb545c076f75b051be1128efd91fe7e47bd6d042fe9577e3b19fb0bf6e218c4"
 
 WORKDIR = "/content/botx8"
 BUNDLE_PATH = "/content/bt200_bundle.tar.gz"
+PATCH_PATH = "/content/bt200_patch.tar.gz"
 
 
 def run(cmd, cwd=None, env=None):
@@ -53,25 +55,29 @@ def ensure_deps():
 
 
 def download_and_extract():
+    import boto3
+
     os.makedirs(WORKDIR, exist_ok=True)
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT,
+        aws_access_key_id=R2_ACCESS_KEY,
+        aws_secret_access_key=R2_SECRET_KEY,
+        region_name="auto",
+    )
     marker = os.path.join(WORKDIR, "configs/backtest_200p_fixed_stake_config.json")
     if not os.path.exists(marker):
-        import boto3
-
         print(f"Downloading s3://{R2_BUCKET}/{R2_KEY} -> {BUNDLE_PATH} ...", flush=True)
         t0 = time.time()
-        s3 = boto3.client(
-            "s3",
-            endpoint_url=R2_ENDPOINT,
-            aws_access_key_id=R2_ACCESS_KEY,
-            aws_secret_access_key=R2_SECRET_KEY,
-            region_name="auto",
-        )
         s3.download_file(R2_BUCKET, R2_KEY, BUNDLE_PATH)
         print(f"Downloaded in {time.time() - t0:.1f}s", flush=True)
         run(f"tar -xzf {BUNDLE_PATH} -C {WORKDIR}")
     else:
-        print("Workspace already extracted, skipping R2 download.", flush=True)
+        print("Base bundle already extracted, skipping 1.5GB download.", flush=True)
+
+    print(f"Applying latest patch s3://{R2_BUCKET}/{R2_PATCH_KEY} ...", flush=True)
+    s3.download_file(R2_BUCKET, R2_PATCH_KEY, PATCH_PATH)
+    run(f"tar -xzf {PATCH_PATH} -C {WORKDIR}")
 
 
 def run_backtest(timerange: str, label: str):
