@@ -102,14 +102,14 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         # Engine 2: Dedicated AI v9 / v6 / v8_500p / v4 models for 8 Smart Money tags (811-814, 861-864)
         self.long_ai_v4 = (
             self._load_model("user_data/models/mm_long_gatekeeper_v9_sm.pkl")
-            or self._load_model("user_data/models/mm_long_gatekeeper_v6_sm.pkl")
             or self._load_model("user_data/models/mm_long_gatekeeper_v8_500p_sm.pkl")
+            or self._load_model("user_data/models/mm_long_gatekeeper_v6_sm.pkl")
             or self._load_model("user_data/models/mm_long_gatekeeper_v4_sm.pkl")
         )
         self.short_ai_v4 = (
             self._load_model("user_data/models/mm_short_gatekeeper_v9_sm.pkl")
-            or self._load_model("user_data/models/mm_short_gatekeeper_v6_sm.pkl")
             or self._load_model("user_data/models/mm_short_gatekeeper_v8_500p_sm.pkl")
+            or self._load_model("user_data/models/mm_short_gatekeeper_v6_sm.pkl")
             or self._load_model("user_data/models/mm_short_gatekeeper_v4_sm.pkl")
         )
 
