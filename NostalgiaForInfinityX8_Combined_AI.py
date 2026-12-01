@@ -88,7 +88,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
     def version(self) -> str:
         base_ver = super().version()
-        return f"{base_ver} + AI_Gatekeeper_v13.7_MMLiquidity_AI"
+        return f"{base_ver} + AI_Gatekeeper_v14.0_MM_SmartMoney"
 
     def __init__(self, config: dict) -> None:
         # Tạm thời ẩn các key custom khỏi nfi_parameters để Nostalgia gốc không log warning không cần thiết
@@ -1418,6 +1418,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if self._is_tag_disabled(entry_tag):
             log.info("Unified Tag Toggle blocked %s entry for %s (tag=%s)", side, pair, entry_tag)
             return False
+
+        if hasattr(self, "mm_liquidity") and self.mm_liquidity is not None:
+            if not self.mm_liquidity.allow_sm_entry(entry_tag, current_time, cooldown_sec=0.0):
+                return False
 
         # Asymmetric Pump & Dump Circuit Breaker & Tag Quality Filter cho vị thế Long
         if side in ("long", "buy") and hasattr(self, "dp") and self.dp is not None:
