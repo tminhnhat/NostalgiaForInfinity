@@ -449,6 +449,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_rsi_15m"] >= 62.0)
             & (df["real_taker_buy_ratio"] <= 0.44)
             & (df["mm_rvol"] >= 1.5)
+            & (df["btc_ret_24h"] <= -0.005)
             & (df["mm_dist_ema200_1h"] <= -0.03)
         )
         whale_ok_s = (df["whale_trade_size_ratio"] >= 1.15) | ((~has_whale) & (df["mm_absorption"] >= 1.8))
