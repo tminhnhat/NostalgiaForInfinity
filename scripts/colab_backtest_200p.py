@@ -80,14 +80,17 @@ def download_and_extract():
     run(f"tar -xzf {PATCH_PATH} -C {WORKDIR}")
 
 
+CONFIG_PATH = sys.argv[1] if len(sys.argv) > 1 else "configs/backtest_200p_compound_config.json"
+
+
 def run_backtest(timerange: str, label: str):
-    print(f"\n{'=' * 72}\nBACKTEST: {label} ({timerange})\n{'=' * 72}", flush=True)
+    print(f"\n{'=' * 72}\nBACKTEST [{CONFIG_PATH}]: {label} ({timerange})\n{'=' * 72}", flush=True)
     env = os.environ.copy()
     env["FREQTRADE__STRATEGY"] = "NostalgiaForInfinityX8_SM8_Standalone"
     env["PYTHONPATH"] = WORKDIR
     cmd = (
         "freqtrade backtesting "
-        "-c configs/backtest_200p_fixed_stake_config.json "
+        f"-c {CONFIG_PATH} "
         "--strategy NostalgiaForInfinityX8_SM8_Standalone "
         "--strategy-path . "
         "--userdir user_data "

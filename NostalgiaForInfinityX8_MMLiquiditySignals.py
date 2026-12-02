@@ -493,6 +493,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             df["enter_short"] = 0
         if "enter_tag" not in df.columns:
             df["enter_tag"] = ""
+        if "mm_ai_prob" not in df.columns:
+            df["mm_ai_prob"] = np.float32(0.0)
+        if "mm_ai_req_th" not in df.columns:
+            df["mm_ai_req_th"] = np.float32(0.0)
 
         pair = metadata.get("pair", "")
         has_liq = (df["volume"] > 0) & (df["mm_quote_vol_1h"] >= 400_000.0)
@@ -604,7 +608,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
                 th_map = self.long_ai_v4.get("thresholds", {0: 0.60, 1: 0.58, 2: 0.60, 3: 0.60})
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
-                passed_idx = sm_l_cand[probs >= req_th]
+                passed_mask = probs >= req_th
+                passed_idx = sm_l_cand[passed_mask]
+                if len(passed_idx) > 0:
+                    df.loc[passed_idx, "mm_ai_prob"] = probs[passed_mask].astype(np.float32)
+                    df.loc[passed_idx, "mm_ai_req_th"] = req_th[passed_mask].astype(np.float32)
                 last_sm_l_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
@@ -715,7 +723,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
                 th_map = self.short_ai_v4.get("thresholds", {0: 0.60, 1: 0.60, 2: 0.60, 3: 0.60})
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
-                passed_idx = sm_s_cand[probs >= req_th]
+                passed_mask = probs >= req_th
+                passed_idx = sm_s_cand[passed_mask]
+                if len(passed_idx) > 0:
+                    df.loc[passed_idx, "mm_ai_prob"] = probs[passed_mask].astype(np.float32)
+                    df.loc[passed_idx, "mm_ai_req_th"] = req_th[passed_mask].astype(np.float32)
                 last_sm_s_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
@@ -733,10 +745,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.at[idx, "enter_short"] = 1
                     df.at[idx, "enter_tag"] = tag
 
-        # Free temporary MM/OI feature columns after scoring (keep only mm_vwap_4h for custom_exit)
+        # Free temporary MM/OI feature columns after scoring (keep exit/sizing columns)
         drop_cols = [
             c for c in df.columns
-            if c != "mm_vwap_4h" and (
+            if c not in ("mm_vwap_4h", "mm_ai_prob", "mm_ai_req_th") and (
                 c.startswith("mm_") or c.startswith("real_") or c.startswith("oi_")
                 or c in (
                     "quote_volume", "count", "taker_buy_quote_volume", "whale_trade_size_ratio",
