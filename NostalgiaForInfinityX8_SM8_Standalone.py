@@ -42,6 +42,7 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
             "861": True, "862": True, "863": True, "864": True,
         }
         self.mm_signals = NostalgiaForInfinityX8_MMLiquiditySignals(sm_cfg)
+        self._peak_equity: float = float(config.get("dry_run_wallet", 200.0) or 200.0)
 
     def informative_pairs(self) -> List[Tuple[str, str]]:
         pairs = self.dp.current_whitelist() if self.dp else []
@@ -82,6 +83,7 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
                     "date", "open", "high", "low", "close", "volume",
                     "enter_long", "enter_short", "enter_tag",
                     "exit_long", "exit_short", "mm_vwap_4h",
+                    "mm_ai_prob", "mm_ai_req_th",
                 ) if c in df.columns
             ]
             return df[keep].copy()
@@ -107,6 +109,66 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
         except Exception:
             pass
         return self.mm_signals.allow_sm_entry(entry_tag, current_time, cooldown_sec=0.0)
+
+    def custom_stake_amount(
+        self,
+        pair: str,
+        current_time: datetime,
+        current_rate: float,
+        proposed_stake: float,
+        min_stake: Optional[float],
+        max_stake: float,
+        leverage: float,
+        entry_tag: Optional[str],
+        side: str,
+        **kwargs,
+    ) -> float:
+        total_wallet = float(proposed_stake)
+        if getattr(self, "wallets", None) is not None:
+            try:
+                total_wallet = float(self.wallets.get_total_stake_amount())
+            except Exception:
+                pass
+        if total_wallet <= 0.0:
+            return float(proposed_stake)
+
+        self._peak_equity = max(self._peak_equity, total_wallet)
+        base_stake = total_wallet * 0.105
+
+        tag = str(entry_tag or "")
+        if any(t in tag for t in ("813_MM_ABS_L", "864_MM_CAS_S", "861_MM_SFP_S")):
+            tag_mult = 1.20
+        elif any(t in tag for t in ("814_MM_FLS_L", "811_MM_SFP_L")):
+            tag_mult = 1.00
+        else:
+            tag_mult = 0.85
+
+        ai_mult = 1.00
+        if self.dp is not None:
+            try:
+                df_pair, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+                if len(df_pair) > 0:
+                    rows = df_pair.loc[df_pair["date"] <= current_time]
+                    if len(rows) > 0:
+                        last_row = rows.iloc[-1]
+                        margin = float(last_row.get("mm_ai_prob", 0.0)) - float(last_row.get("mm_ai_req_th", 0.0))
+                        if margin >= 0.025:
+                            ai_mult = 1.35
+                        elif margin >= 0.012:
+                            ai_mult = 1.18
+            except Exception:
+                pass
+
+        dd_pct = (self._peak_equity - total_wallet) / max(self._peak_equity, 1e-6)
+        dd_mult = 0.65 if dd_pct >= 0.035 else 1.00
+
+        mult = min(1.80, max(0.55, tag_mult * ai_mult * dd_mult))
+        stake = base_stake * mult
+        lo = float(min_stake or 5.0)
+        hi = min(float(max_stake), total_wallet * 0.185)
+        if hi < lo:
+            return float(proposed_stake)
+        return max(lo, min(stake, hi))
 
     def custom_exit(
         self,
