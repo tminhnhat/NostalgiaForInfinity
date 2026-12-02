@@ -128,13 +128,42 @@ class BinanceMMDataProvider:
 
         snap: Dict[str, float] = {c: np.nan for c in ENRICHED_COLS}
 
-        # 1. Recent 5m klines (real taker_buy_quote_volume & trade count)
-        kl = self._get_json("/fapi/v1/klines", {"symbol": sym, "interval": "5m", "limit": 2})
+        # 1. Recent 5m klines (real taker_buy_quote_volume, trade count & rolling orderflow)
+        kl = self._get_json("/fapi/v1/klines", {"symbol": sym, "interval": "5m", "limit": 100})
         if isinstance(kl, list) and len(kl) >= 2:
-            bar = kl[-2]  # last closed 5m candle
+            closed = kl[:-1]  # all closed 5m candles
+            bar = closed[-1]
             snap["quote_volume"] = float(bar[7])
             snap["count"] = float(bar[8])
             snap["taker_buy_quote_volume"] = float(bar[10])
+
+            if len(closed) >= 12:
+                eps = 1e-10
+                qvol_arr = np.array([max(float(b[7]), eps) for b in closed], dtype=np.float64)
+                cnt_arr = np.array([max(float(b[8]), 1.0) for b in closed], dtype=np.float64)
+                tb_arr = np.array([max(float(b[10]), 0.0) for b in closed], dtype=np.float64)
+
+                qvol_ma_48 = max(float(np.mean(qvol_arr[-48:])), eps)
+                real_delta = 2.0 * tb_arr - qvol_arr
+                snap["real_taker_buy_ratio"] = float(np.clip(tb_arr[-1] / qvol_arr[-1], 0.0, 1.0))
+                snap["mm_rvol"] = float(qvol_arr[-1] / qvol_ma_48)
+                snap["real_taker_delta_norm"] = float(real_delta[-1] / qvol_ma_48)
+                snap["real_cvd_12_norm"] = float(np.sum(real_delta[-12:]) / (qvol_ma_48 * 12.0))
+                snap["real_cvd_48_norm"] = float(np.sum(real_delta[-48:]) / (qvol_ma_48 * 48.0))
+
+                avg_sz = qvol_arr / cnt_arr
+                avg_sz_ma = max(float(np.mean(avg_sz[-48:])), eps)
+                snap["whale_trade_size_ratio"] = float(avg_sz[-1] / avg_sz_ma)
+
+                if len(real_delta) >= 52:
+                    cvd48_s = pd.Series(real_delta).rolling(48, min_periods=1).sum()
+                    prev_low = float(cvd48_s.rolling(48, min_periods=12).min().shift(3).iloc[-1])
+                    prev_high = float(cvd48_s.rolling(48, min_periods=12).max().shift(3).iloc[-1])
+                    cur_cvd48 = float(cvd48_s.iloc[-1])
+                    if not np.isnan(prev_low):
+                        snap["real_cvd_div_long"] = float((cur_cvd48 - prev_low) / (qvol_ma_48 * 48.0))
+                    if not np.isnan(prev_high):
+                        snap["real_cvd_div_short"] = float((prev_high - cur_cvd48) / (qvol_ma_48 * 48.0))
 
         # 2. Funding rate history (last 30 settlements for funding_rate_z)
         fr = self._get_json("/fapi/v1/fundingRate", {"symbol": sym, "limit": 30})

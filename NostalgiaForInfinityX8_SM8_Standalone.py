@@ -63,15 +63,24 @@ class NostalgiaForInfinityX8_SM8_Standalone(IStrategy):
     ) -> float:
         return min(float(self.futures_mode_leverage), float(max_leverage))
 
+    def _is_live_mode(self) -> bool:
+        if self.dp is not None and getattr(self.dp, "runmode", None) is not None:
+            return getattr(self.dp.runmode, "value", "") in ("live", "dry_run")
+        return False
+
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
-        return self.mm_signals.populate_indicators(dataframe, metadata, dp=self.dp)
+        return self.mm_signals.populate_indicators(
+            dataframe, metadata, dp=self.dp, is_live_mode=self._is_live_mode()
+        )
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         df = dataframe
         df["enter_long"] = 0
         df["enter_short"] = 0
         df["enter_tag"] = ""
-        return self.mm_signals.populate_entry_trend(df, metadata)
+        return self.mm_signals.populate_entry_trend(
+            df, metadata, is_live_mode=self._is_live_mode()
+        )
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         df = dataframe

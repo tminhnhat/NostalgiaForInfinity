@@ -480,6 +480,20 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         )
         return c861, c862, c863, c864
 
+    def _apply_live_snapshot(self, df: DataFrame, pair: str) -> None:
+        """Fetch and apply live Binance Futures orderflow/OI/funding snapshot on the last candle."""
+        if len(df) == 0 or not pair:
+            return
+        last_idx = df.index[-1]
+        snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[last_idx, "mm_quote_vol_1h"]))
+        for k, v in snap.items():
+            if k in df.columns and not np.isnan(v):
+                df.at[last_idx, k] = np.float32(v)
+        rvol = float(df.at[last_idx, "mm_rvol"])
+        body_pct = float(df.at[last_idx, "mm_body_pct"])
+        atr_pct = max(float(df.at[last_idx, "mm_atr_pct"]), 1e-10)
+        df.at[last_idx, "mm_absorption"] = np.float32(rvol / max(body_pct / atr_pct, 0.25))
+
     def populate_entry_trend(
         self,
         dataframe: DataFrame,
@@ -582,6 +596,20 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         # =====================================================================
         # SMART MONEY LONG CANDIDATES (811-814) + Dedicated LightGBM Long AI v6/v4
         # =====================================================================
+        if is_live_mode and pair and len(df) > 0:
+            last_idx = df.index[-1]
+            if (
+                float(df.at[last_idx, "volume"]) > 0
+                and float(df.at[last_idx, "mm_quote_vol_1h"]) >= 150_000.0
+                and 0.0025 <= float(df.at[last_idx, "mm_atr_pct"]) <= 0.012
+                and (
+                    float(df.at[last_idx, "mm_vwap_z_24h"]) <= -1.0
+                    or float(df.at[last_idx, "mm_vwap_z_24h"]) >= 1.4
+                    or float(df.at[last_idx, "mm_vwap_z_4h"]) <= 0.25
+                )
+            ):
+                self._apply_live_snapshot(df, pair)
+
         if self.enable_mm_long and self.long_ai_v4 is not None:
             c811, c812, c813, c814 = self.compute_sm8_long_candidates(df, self.tag_toggles)
             no_existing_l = df["enter_long"] == 0
@@ -593,10 +621,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             sm_l_cand = df.index[c811 | c812 | c813 | c814]
             if len(sm_l_cand) > 0:
                 if is_live_mode and (df.index[-1] in sm_l_cand) and pair:
-                    snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[df.index[-1], "mm_quote_vol_1h"]))
-                    for k, v in snap.items():
-                        if k in df.columns and not np.isnan(v):
-                            df.at[df.index[-1], k] = np.float32(v)
+                    self._apply_live_snapshot(df, pair)
 
                 setup_arr = np.where(
                     c811.loc[sm_l_cand], 0.0,
@@ -708,10 +733,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             sm_s_cand = df.index[c861 | c862 | c863 | c864]
             if len(sm_s_cand) > 0:
                 if is_live_mode and (df.index[-1] in sm_s_cand) and pair:
-                    snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[df.index[-1], "mm_quote_vol_1h"]))
-                    for k, v in snap.items():
-                        if k in df.columns and not np.isnan(v):
-                            df.at[df.index[-1], k] = np.float32(v)
+                    self._apply_live_snapshot(df, pair)
 
                 setup_arr = np.where(
                     c861.loc[sm_s_cand], 0.0,
