@@ -415,7 +415,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c814 = (
             sm_l_pre
             & toggles.get("814", True)
-            & (df["btc_ret_24h"] >= -0.045)
+            & (df["btc_ret_24h"] >= -0.0425)
             & ((df["oi_chg_1h"] <= -0.020) | (df["oi_chg_15m"] <= -0.012) | df["oi_chg_1h"].isna())
             & (df["mm_vwap_z_24h"] <= -1.5)
             & (df["mm_vwap_z_24h"] >= -6.00)
@@ -428,7 +428,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_lower_wick_ratio"] >= 0.35)
             & (df["mm_absorption"] >= 6.00)
             & (df["mm_rvol"] >= 1.5)
-            & (df["mm_rvol"] <= 4.80)
+            & (df["mm_rvol"] <= 3.12)
         )
         return c811, c812, c813, c814
 
