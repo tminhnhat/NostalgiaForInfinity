@@ -565,7 +565,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_dist_ema200_1h"] >= -0.10)
                 & (df["mm_rsi_1h"] >= 21.0)
             )
-            # 802_MM_AI (reference tag - untouched)
+            # 802_MM_AI (upgraded v14.5: crash & shallow-pullback guards)
             c802 = (
                 l_pre
                 & self.tag_toggles.get("802", True)
@@ -573,6 +573,9 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_vwap_z_24h"] <= -2.5)
                 & (df["mm_absorption"] >= 2.5)
                 & (df["mm_mfi_14"] < 35.0)
+                & (df["mm_rvol"] <= 8.0)
+                & (df["mm_dist_ema200_1h"] <= -0.05)
+                & (df["btc_ret_1h"] >= -0.020)
             )
             l_pre_803 = (
                 has_liq
@@ -1033,6 +1036,13 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 return f"exit_mm_short_hard_sl ( {orig_tag})"
             if dur_hours >= 72.0:
                 return f"exit_mm_short_max_72h ( {orig_tag})"
+        elif "802_MM_AI" in orig_tag:
+            if current_profit <= -0.18:
+                return f"exit_mm_long_hard_sl ( {orig_tag})"
+            if dur_hours >= 12.0 and current_profit <= -0.05:
+                return f"exit_mm_long_timestop_12h ( {orig_tag})"
+            if dur_hours >= 72.0:
+                return f"exit_mm_long_max_72h ( {orig_tag})"
         else:
             if current_profit <= -0.36:
                 return f"exit_mm_long_hard_sl ( {orig_tag})"
