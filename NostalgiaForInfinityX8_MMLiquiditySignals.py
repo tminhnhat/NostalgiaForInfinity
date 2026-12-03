@@ -595,7 +595,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_absorption"] >= 1.5)
                 & (df["btc_ret_1h"] >= -0.018)
                 & (df["mm_dist_ema200_1h"] >= -0.115)
-                & (df["mm_rsi_1h"] >= 17.0)
+                & (df["mm_rsi_1h"] >= 26.0)
                 & oi_flush_ok_803
             )
 

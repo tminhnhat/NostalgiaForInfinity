@@ -1074,7 +1074,13 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         #   âm >= -88% ROE (-17.6% spot) để bảo toàn vốn và giữ khoảng đệm 1.5-2.0% spot
         #   trước giá thanh lý của Binance (-95% ROE).
         # -> Sàn Binance TUYỆT ĐỐI không bao giờ có thể chạm vào lệnh để cưỡng chế thanh lý!
-        hard_sl_threshold = -0.35 if trade.is_short else -0.88
+        orig_tokens = set(str(orig_tag).split())
+        if trade.is_short:
+            hard_sl_threshold = -0.35
+        elif orig_tokens & {"3", "42"}:
+            hard_sl_threshold = -0.46
+        else:
+            hard_sl_threshold = -0.88
         if current_profit <= hard_sl_threshold:
             log.warning(
                 "Hard Pre-emptive Stoploss: %s (%s 5x) | profit=%.2f%% <= %.1f%% ROE. Cắt lỗ chủ động triệt tiêu 100%% rủi ro thanh lý sàn!",
@@ -1363,7 +1369,12 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         long_tag_tokens = set((getattr(trade, "enter_tag", "") or "").split())
         risky_long_tags = {"3", "4", "45", "120"}
         elite_long_tags = {"1", "2", "6", "42", "43", "44", "62", "64", "65", "141", "142"}
-        dca_cap_mult = 2.0 if (long_tag_tokens & risky_long_tags and not (long_tag_tokens & elite_long_tags)) else 2.8
+        if long_tag_tokens & {"3", "42"}:
+            dca_cap_mult = 1.2
+        elif (long_tag_tokens & risky_long_tags) and not (long_tag_tokens & elite_long_tags):
+            dca_cap_mult = 2.0
+        else:
+            dca_cap_mult = 2.8
         max_allowed_total = dca_cap_mult * first_stake
         remaining_cap = max(0.0, max_allowed_total - trade.stake_amount)
 
@@ -1470,6 +1481,12 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                         sensitive_long_tags = {"3", "4", "6", "45"}
                         elite_safe_tags = {"1", "2", "42", "43", "44", "62", "64", "65", "141", "142"}
                         if (etag_tokens & sensitive_long_tags) and not (etag_tokens & elite_safe_tags):
+                            if ("3" in etag_tokens) and (vol_ratio > 3.5):
+                                log.warning(
+                                    "Tag 3 Volume Breakdown Guard: Blocked %s (%s) | vol_ratio=%.2fx > 3.5",
+                                    pair, entry_tag, vol_ratio,
+                                )
+                                return False
                             d_e200 = last_row.get("ai_feat_pair_dist_ema200_1h", None)
                             if d_e200 is None:
                                 e200 = last_row.get("EMA_200_1h", None) or last_row.get("ema_200_1h", None)
