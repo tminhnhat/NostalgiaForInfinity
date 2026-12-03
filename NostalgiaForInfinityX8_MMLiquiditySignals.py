@@ -391,15 +391,14 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c813 = (
             sm_l_pre
             & toggles.get("813", True)
-            & (df["btc_ret_24h"] >= -0.025)
-            & (df["mm_vwap_z_24h"] <= -1.45)
-            & (df["mm_rsi_15m"] <= 42.0)
-            & (df["mm_lower_wick_ratio"] >= 0.25)
+            & (df["btc_ret_24h"] >= -0.030)
+            & (df["mm_vwap_z_24h"] <= -1.35)
+            & (df["mm_rsi_15m"] <= 45.0)
             & (df["mm_rvol"] >= 1.40)
             & (df["mm_absorption"] >= 1.50)
             & whale_ok_l
             & (df["real_cvd_div_long"] > 0.012)
-            & (df["real_taker_buy_ratio"] >= 0.48)
+            & (df["real_taker_buy_ratio"] >= 0.46)
         )
         c814 = (
             sm_l_pre
@@ -468,18 +467,17 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c864 = (
             sm_s_pre
             & toggles.get("864", True)
-            & (df["mm_vwap_z_4h"] >= -1.15)
-            & (df["mm_vwap_z_4h"] <= 0.15)
+            & (df["mm_vwap_z_4h"] >= -1.60)
+            & (df["mm_vwap_z_4h"] <= 0.20)
             & (df["real_taker_buy_ratio"] <= 0.43)
             & (df["real_taker_delta_norm"] <= -0.22)
             & (df["mm_rvol"] >= 1.35)
             & (df["btc_ret_15m"] <= -0.001)
             & (df["btc_ret_1h"] <= -0.008)
             & (df["btc_ret_24h"] <= -0.015)
-            & (df["btc_ret_24h"] >= -0.065)
+            & (df["btc_ret_24h"] >= -0.070)
             & (df["mm_dist_ema200_1h"] <= -0.01)
-            & (df["mm_rsi_15m"] >= 32.0)
-            & (df["mm_rsi_1h"] >= 30.0)
+            & (df["mm_rsi_15m"] >= 28.0)
             & (df["mm_rsi_1h"] <= 50.0)
         )
         return c861, c862, c863, c864
@@ -636,7 +634,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.long_ai_v4["features"]
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
                 th_map = dict(self.long_ai_v4.get("thresholds", {0: 0.60, 1: 0.58, 2: 0.60, 3: 0.60}))
-                th_map[2] = max(float(th_map.get(2, 0.60)), 0.875)
+                th_map[2] = max(float(th_map.get(2, 0.60)), 0.856)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
                 passed_idx = sm_l_cand[passed_mask]
@@ -749,7 +747,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.short_ai_v4["features"]
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
                 th_map = dict(self.short_ai_v4.get("thresholds", {0: 0.60, 1: 0.60, 2: 0.60, 3: 0.60}))
-                th_map[3] = max(float(th_map.get(3, 0.60)), 0.855)
+                th_map[3] = max(float(th_map.get(3, 0.60)), 0.824)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
                 passed_idx = sm_s_cand[passed_mask]
