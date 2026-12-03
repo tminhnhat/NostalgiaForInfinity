@@ -1478,6 +1478,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
                         # Long Tag Quality Guard (v11.0): Chặn các tag nhạy cảm (3, 4, 6, 45) khi giá gãy quá sâu dưới EMA200 1h & BTC yếu
                         etag_tokens = set(str(entry_tag or "").split())
+                        if ("42" in etag_tokens) and Trade is not None:
+                            has_open_42 = any(
+                                "42" in str(getattr(t, "enter_tag", "") or "").split()
+                                for t in Trade.get_open_trades()
+                            )
+                            if has_open_42:
+                                log.info("Tag 42 Anti-Correlation Guard: Blocked concurrent 42 entry %s", pair)
+                                return False
                         sensitive_long_tags = {"3", "4", "6", "45"}
                         elite_safe_tags = {"1", "2", "42", "43", "44", "62", "64", "65", "141", "142"}
                         if (etag_tokens & sensitive_long_tags) and not (etag_tokens & elite_safe_tags):

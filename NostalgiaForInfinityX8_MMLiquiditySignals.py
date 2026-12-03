@@ -563,6 +563,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_absorption"] >= 2.5)
                 & (df["btc_ret_1h"] >= -0.020)
                 & (df["mm_dist_ema200_1h"] >= -0.10)
+                & (df["mm_rsi_15m"] >= 19.2)
                 & (df["mm_rsi_1h"] >= 21.0)
             )
             # 802_MM_AI (upgraded v14.5: knife-catch & shallow-pullback guards)
