@@ -391,7 +391,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c813 = (
             sm_l_pre
             & toggles.get("813", True)
-            & (df["btc_ret_24h"] >= -0.030)
+            & (df["btc_ret_24h"] >= -0.068)
             & (df["mm_vwap_z_24h"] <= -1.35)
             & (df["mm_rsi_15m"] <= 45.0)
             & (df["mm_rvol"] >= 1.40)
@@ -467,7 +467,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c864 = (
             sm_s_pre
             & toggles.get("864", True)
-            & (df["mm_vwap_z_4h"] >= -1.60)
+            & (df["mm_vwap_z_4h"] >= -1.00)
             & (df["mm_vwap_z_4h"] <= 0.20)
             & (df["real_taker_buy_ratio"] <= 0.43)
             & (df["real_taker_delta_norm"] <= -0.22)
@@ -634,7 +634,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.long_ai_v4["features"]
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
                 th_map = dict(self.long_ai_v4.get("thresholds", {0: 0.60, 1: 0.58, 2: 0.60, 3: 0.60}))
-                th_map[2] = max(float(th_map.get(2, 0.60)), 0.856)
+                th_map[2] = max(float(th_map.get(2, 0.60)), 0.854)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
                 passed_idx = sm_l_cand[passed_mask]
@@ -747,7 +747,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.short_ai_v4["features"]
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
                 th_map = dict(self.short_ai_v4.get("thresholds", {0: 0.60, 1: 0.60, 2: 0.60, 3: 0.60}))
-                th_map[3] = max(float(th_map.get(3, 0.60)), 0.824)
+                th_map[3] = max(float(th_map.get(3, 0.60)), 0.820)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
                 passed_idx = sm_s_cand[passed_mask]
