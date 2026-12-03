@@ -1421,12 +1421,12 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         if hasattr(self, "mm_liquidity") and self.mm_liquidity is not None:
             etag_str = str(entry_tag or "")
-            is_813_864 = ("813_MM_ABS_L" in etag_str) or ("864_MM_CAS_S" in etag_str)
-            sm_cooldown = 3600.0 if is_813_864 else 0.0
+            guarded_sm_tags = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
+            tag_key = next((t for t in guarded_sm_tags if t in etag_str), None)
+            sm_cooldown = 3600.0 if tag_key is not None else 0.0
             if not self.mm_liquidity.allow_sm_entry(entry_tag, current_time, cooldown_sec=sm_cooldown):
                 return False
-            if is_813_864 and Trade is not None:
-                tag_key = "813_MM_ABS_L" if "813_MM_ABS_L" in etag_str else "864_MM_CAS_S"
+            if tag_key is not None and Trade is not None:
                 same_tag_open = sum(
                     1 for t in Trade.get_open_trades()
                     if tag_key in str(getattr(t, "enter_tag", "") or "")
@@ -1676,8 +1676,9 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         # Sàn tối thiểu: Đảm bảo không nhỏ hơn min_stake của sàn (5 USDT), và tối thiểu 30% raw_proposed
         etag_full = str(entry_tag or "")
-        if ("813_MM_ABS_L" in etag_full) or ("864_MM_CAS_S" in etag_full):
-            tag_key = "813_MM_ABS_L" if "813_MM_ABS_L" in etag_full else "864_MM_CAS_S"
+        guarded_sm_tags = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
+        tag_key = next((t for t in guarded_sm_tags if t in etag_full), None)
+        if tag_key is not None:
             same_tag_open = sum(
                 1 for t in open_trades_list
                 if tag_key in str(getattr(t, "enter_tag", "") or "")
