@@ -418,7 +418,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["btc_ret_24h"] >= -0.0425)
             & ((df["oi_chg_1h"] <= -0.020) | (df["oi_chg_15m"] <= -0.012) | df["oi_chg_1h"].isna())
             & (df["mm_vwap_z_24h"] <= -1.5)
-            & (df["mm_vwap_z_24h"] >= -6.00)
+            & (df["mm_vwap_z_24h"] >= -5.50)
             & (df["mm_vwap_z_4h"] >= -4.00)
             & (df["mm_vwap_z_4h"] <= -2.30)
             & (df["mm_dist_ema200_1h"] <= -0.090)
