@@ -1676,17 +1676,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         # Sàn tối thiểu: Đảm bảo không nhỏ hơn min_stake của sàn (5 USDT), và tối thiểu 30% raw_proposed
         etag_full = str(entry_tag or "")
-        guarded_sm_tags = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S", "802_MM_AI")
+        guarded_sm_tags = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
         tag_key = next((t for t in guarded_sm_tags if t in etag_full), None)
         if tag_key is not None:
             same_tag_open = sum(
                 1 for t in open_trades_list
                 if tag_key in str(getattr(t, "enter_tag", "") or "")
             )
-            if tag_key == "802_MM_AI":
-                sm_cap_mult = 0.75 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
-            else:
-                sm_cap_mult = 0.70 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
+            sm_cap_mult = 0.70 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
             max_allowed_stake = min(max_allowed_stake, sm_cap_mult * raw_proposed)
 
         min_allowed_stake = max(5.0, 0.30 * raw_proposed)
