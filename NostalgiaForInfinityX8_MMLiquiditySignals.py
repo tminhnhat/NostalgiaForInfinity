@@ -115,10 +115,20 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         self._recent_long_entry_ts: List[float] = []
         self._recent_sm_long_ts: Optional[float] = None
         self._recent_sm_short_ts: Optional[float] = None
+        self._recent_sm_tag_ts: Dict[str, float] = {}
 
     def allow_sm_entry(self, tag_str: Optional[str], current_time: datetime, cooldown_sec: float = 0.0) -> bool:
-        """Global anti-correlation lock: max 1 Smart Money Long / Short entry per cooldown across all pairs."""
+        """Global anti-correlation lock: per-tag cooldown for guarded SM tags, side-level otherwise."""
         raw = str(tag_str or "")
+        guarded = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
+        matched = next((t for t in guarded if t in raw), None)
+        if matched is not None:
+            cur_ts = current_time.timestamp()
+            prev_ts = self._recent_sm_tag_ts.get(matched)
+            if prev_ts is not None and 0.0 <= (cur_ts - prev_ts) < cooldown_sec:
+                return False
+            self._recent_sm_tag_ts[matched] = cur_ts
+            return True
         is_sm_long = any(t in raw for t in ("811_MM_", "812_MM_", "813_MM_", "814_MM_"))
         is_sm_short = any(t in raw for t in ("861_MM_", "862_MM_", "863_MM_", "864_MM_"))
         if not (is_sm_long or is_sm_short):
@@ -391,9 +401,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c813 = (
             sm_l_pre
             & toggles.get("813", True)
+            & (df["btc_ret_4h"] >= -0.024)
             & (df["btc_ret_24h"] >= -0.068)
             & (df["mm_vwap_z_24h"] <= -1.35)
-            & (df["mm_vwap_z_24h"] >= -6.00)
+            & (df["mm_vwap_z_24h"] >= -5.50)
             & (df["mm_rsi_15m"] <= 45.0)
             & (df["mm_rvol"] >= 1.40)
             & (df["mm_absorption"] >= 3.00)
