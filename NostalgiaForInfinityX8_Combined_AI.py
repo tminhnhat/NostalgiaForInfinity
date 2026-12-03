@@ -1420,8 +1420,19 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             return False
 
         if hasattr(self, "mm_liquidity") and self.mm_liquidity is not None:
-            if not self.mm_liquidity.allow_sm_entry(entry_tag, current_time, cooldown_sec=0.0):
+            etag_str = str(entry_tag or "")
+            is_813_864 = ("813_MM_ABS_L" in etag_str) or ("864_MM_CAS_S" in etag_str)
+            sm_cooldown = 3600.0 if is_813_864 else 0.0
+            if not self.mm_liquidity.allow_sm_entry(entry_tag, current_time, cooldown_sec=sm_cooldown):
                 return False
+            if is_813_864 and Trade is not None:
+                tag_key = "813_MM_ABS_L" if "813_MM_ABS_L" in etag_str else "864_MM_CAS_S"
+                same_tag_open = sum(
+                    1 for t in Trade.get_open_trades()
+                    if tag_key in str(getattr(t, "enter_tag", "") or "")
+                )
+                if same_tag_open >= 2:
+                    return False
 
         # Asymmetric Pump & Dump Circuit Breaker & Tag Quality Filter cho vị thế Long
         if side in ("long", "buy") and hasattr(self, "dp") and self.dp is not None:
@@ -1664,6 +1675,16 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 max_allowed_stake = 1.00 * raw_proposed
 
         # Sàn tối thiểu: Đảm bảo không nhỏ hơn min_stake của sàn (5 USDT), và tối thiểu 30% raw_proposed
+        etag_full = str(entry_tag or "")
+        if ("813_MM_ABS_L" in etag_full) or ("864_MM_CAS_S" in etag_full):
+            tag_key = "813_MM_ABS_L" if "813_MM_ABS_L" in etag_full else "864_MM_CAS_S"
+            same_tag_open = sum(
+                1 for t in open_trades_list
+                if tag_key in str(getattr(t, "enter_tag", "") or "")
+            )
+            sm_cap_mult = 0.70 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
+            max_allowed_stake = min(max_allowed_stake, sm_cap_mult * raw_proposed)
+
         min_allowed_stake = max(5.0, 0.30 * raw_proposed)
 
         if min_stake is not None:
