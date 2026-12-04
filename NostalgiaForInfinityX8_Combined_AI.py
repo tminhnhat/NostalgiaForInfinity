@@ -1263,6 +1263,28 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         trade.enter_tag = orig_tag
         return res
 
+    @staticmethod
+    def _find_candle_idx(dt_series: pd.Series, current_time: datetime) -> int:
+        """Locate the latest candle index at or before current_time, aligning tz and datetime unit."""
+        cur_ts = pd.Timestamp(current_time)
+        series_tz = getattr(dt_series.dt, "tz", None)
+        if series_tz is not None:
+            cur_ts = cur_ts.tz_localize(series_tz) if cur_ts.tzinfo is None else cur_ts.tz_convert(series_tz)
+        elif cur_ts.tzinfo is not None:
+            cur_ts = cur_ts.tz_localize(None)
+
+        series_unit = getattr(dt_series.dt, "unit", None)
+        if series_unit:
+            cur_ts = cur_ts.floor("s").as_unit(series_unit)
+
+        idx = int(dt_series.searchsorted(cur_ts))
+        n = len(dt_series)
+        if idx >= n:
+            idx = n - 1
+        elif dt_series.iloc[idx] > cur_ts and idx > 0:
+            idx -= 1
+        return idx
+
     def adjust_trade_position(
         self,
         trade: Trade,
@@ -1327,13 +1349,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             try:
                 df_pair, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
                 if len(df_pair) > 0:
-                    dt_series = df_pair["date"]
-                    cur_dt = pd.to_datetime(current_time)
-                    idx = dt_series.searchsorted(cur_dt)
-                    if idx >= len(df_pair):
-                        idx = len(df_pair) - 1
-                    elif dt_series.iloc[idx] > cur_dt and idx > 0:
-                        idx -= 1
+                    idx = self._find_candle_idx(df_pair["date"], current_time)
                     last_c = df_pair.iloc[idx]
                     d_e200_1h = last_c.get("ai_feat_dist_ema200_1h", None)
                     if d_e200_1h is None:
@@ -1450,13 +1466,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             try:
                 df_pair, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
                 if len(df_pair) >= 50:
-                    dt_series = df_pair["date"]
-                    cur_dt = pd.to_datetime(current_time)
-                    idx = dt_series.searchsorted(cur_dt)
-                    if idx >= len(df_pair):
-                        idx = len(df_pair) - 1
-                    elif dt_series.iloc[idx] > cur_dt and idx > 0:
-                        idx -= 1
+                    idx = self._find_candle_idx(df_pair["date"], current_time)
 
                     if idx >= 50:
                         last_row = df_pair.iloc[idx]
@@ -1588,13 +1598,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if hasattr(self, "dp") and self.dp is not None:
             df_pair, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
             if len(df_pair) > 0:
-                dt_series = df_pair["date"]
-                cur_dt = pd.to_datetime(current_time)
-                idx = dt_series.searchsorted(cur_dt)
-                if idx >= len(df_pair):
-                    idx = len(df_pair) - 1
-                elif dt_series.iloc[idx] > cur_dt and idx > 0:
-                    idx -= 1
+                idx = self._find_candle_idx(df_pair["date"], current_time)
                 last_c = df_pair.iloc[idx]
 
                 # 2. Trục 1: Inverse ATR Sizing (Benchmark ATR% = 1.2% / nến 5m)
