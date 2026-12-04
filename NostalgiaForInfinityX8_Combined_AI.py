@@ -45,6 +45,12 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     ai_model_path: str = "user_data/models/nfix8_short_ai_v3.pkl"
     ai_fallback_model_path: str = "user_data/models/nfix8_short_ai_v2.pkl"
 
+    # Cấu hình NFI Original Long AI Gatekeeper (v1 - 365d x 200p)
+    enable_nfi_long_ai_gatekeeper: bool = True
+    long_ai_model_path: str = "user_data/models/nfix8_long_ai_v1.pkl"
+    long_ai_losing_focus_tags: set = {"3", "42", "144"}
+    long_ai_dip_risk_tags: set = {"145", "46", "163", "101", "103"}
+
     # Danh sách các tag custom Short bị loại bỏ:
     # Ở v7.1, v9.0, v10.0 & v11.0, loại bỏ các tag có kỳ vọng âm hoặc nhiễu cao
     disabled_custom_short_tags: set = {
@@ -159,6 +165,8 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         # Nạp mô hình AI (ưu tiên v2, fallback v1)
         self.ai_model = None
         self._load_ai_model()
+        self.long_ai_model = None
+        self._load_long_ai_model()
 
         # Market Maker / Order Flow / Liquidation Heatmap + AI v2 Module (6 tags: 801-803 Long, 851-853 Short)
         nfi_params_cfg = self.config.get("nfi_parameters", {}) if isinstance(self.config, dict) else {}
@@ -370,6 +378,35 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             )
             self.ai_model = None
 
+    def _load_long_ai_model(self) -> None:
+        """Load trained NFI Original Long AI Gatekeeper model bundle."""
+        self.long_ai_model = None
+        self.long_ai_feature_cols = []
+        self.long_ai_p50 = 0.55
+        if os.path.exists(self.long_ai_model_path):
+            try:
+                import joblib
+                bundle = joblib.load(self.long_ai_model_path)
+                if isinstance(bundle, dict) and "model" in bundle:
+                    self.long_ai_model = bundle["model"]
+                    self.long_ai_feature_cols = bundle.get("feature_cols", [])
+                    self.long_ai_p50 = float(bundle.get("p50", 0.55))
+                    ver = bundle.get("version", "v1")
+                    auc_oos = float(bundle.get("auc_oos", 0.0))
+                else:
+                    self.long_ai_model = bundle
+                    ver = "legacy"
+                    auc_oos = 0.0
+                log.info(
+                    "Loaded NFI Long AI Gatekeeper (%s) from %s (Features: %d, P50: %.4f, OOS_AUC: %.4f)",
+                    ver, self.long_ai_model_path, len(self.long_ai_feature_cols), self.long_ai_p50, auc_oos
+                )
+            except Exception as e:
+                log.warning("Failed to load Long AI model from %s: %s. Using heuristic fallback.", self.long_ai_model_path, e)
+                self.long_ai_model = None
+        else:
+            log.info("Long AI model not found at %s; heuristic fallback active.", self.long_ai_model_path)
+
     def populate_indicators(self, df: DataFrame, metadata: dict) -> DataFrame:
         """
         1. Gọi populate_indicators của bản chuẩn (đầy đủ chỉ báo NFI + ShortSignals + Memory downcasting).
@@ -580,6 +617,24 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         df["pnd_drop_72h"] = drop_from_peak_72h.astype(np.float32)
         df["pnd_vol_ratio"] = vol_24h_ratio.astype(np.float32)
 
+        # --- 15. EXTRA FEATURES FOR NFI ORIGINAL LONG AI GATEKEEPER ---
+        c_ser = df["close"].astype(np.float64)
+        v_ser = df["volume"].astype(np.float64)
+        df["ret_15m"] = c_ser.pct_change(3).fillna(0.0).astype(np.float32)
+        df["ret_1h"] = roc_1h = c_ser.pct_change(12).fillna(0.0).astype(np.float32)
+        df["ret_4h"] = c_ser.pct_change(48).fillna(0.0).astype(np.float32)
+        df["ret_24h"] = c_ser.pct_change(288).fillna(0.0).astype(np.float32)
+        df["drawdown_72h"] = drop_from_peak_72h.fillna(0.0).astype(np.float32)
+
+        vsma_288 = v_ser.rolling(288, min_periods=20).mean().to_numpy()
+        vsma_3 = v_ser.rolling(3, min_periods=1).mean().to_numpy()
+        df["nfi_long_rvol"] = (vol / np.maximum(vsma_288, 1e-8)).astype(np.float32)
+        df["nfi_long_vol_surge_3"] = (vsma_3 / np.maximum(vsma_288, 1e-8)).astype(np.float32)
+        df["nfi_long_clv"] = (((close_p - low_p) - (high_p - close_p)) / candle_range).astype(np.float32)
+        df["nfi_long_absorption"] = (df["nfi_long_rvol"].to_numpy() * np.maximum(df["ai_feat_lower_wick"].to_numpy(), 0.0)).astype(np.float32)
+        pv_24 = (c_ser * v_ser).rolling(288, min_periods=20).sum() / np.maximum(v_ser.rolling(288, min_periods=20).sum(), 1e-8)
+        df["nfi_long_dist_vwap_24h"] = ((c_ser - pv_24) / np.maximum(pv_24, 1e-8)).fillna(0.0).astype(np.float32)
+
         return df
 
     def _compute_ai_probability(self, df: DataFrame, candidate_mask: np.ndarray) -> np.ndarray:
@@ -711,6 +766,70 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         return thresholds
 
+    def _compute_nfi_long_ai_probability(self, df: DataFrame, candidate_mask: np.ndarray) -> np.ndarray:
+        """Compute P(Win) for target NFI Original Long tags via nfix8_long_ai_v1 or heuristic fallback."""
+        probs = np.full(len(df), np.nan, dtype=np.float32)
+        cand_indices = np.where(candidate_mask)[0]
+        if len(cand_indices) == 0:
+            return probs
+
+        if self.long_ai_model is not None and self.long_ai_feature_cols:
+            try:
+                col_alias = {
+                    "mm_rvol": "nfi_long_rvol",
+                    "mm_vol_surge_3": "nfi_long_vol_surge_3",
+                    "mm_clv": "nfi_long_clv",
+                    "mm_absorption": "nfi_long_absorption",
+                    "mm_dist_vwap_24h": "nfi_long_dist_vwap_24h",
+                }
+                x_mat = np.zeros((len(cand_indices), len(self.long_ai_feature_cols)), dtype=np.float32)
+                for j, col in enumerate(self.long_ai_feature_cols):
+                    src_col = col_alias.get(col, col)
+                    if src_col in df.columns:
+                        vals = df[src_col].to_numpy()[cand_indices].astype(np.float32)
+                        x_mat[:, j] = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
+                if hasattr(self.long_ai_model, "predict_proba"):
+                    probs[cand_indices] = self.long_ai_model.predict_proba(x_mat)[:, 1].astype(np.float32)
+                    return probs
+            except Exception as e:
+                log.warning("Long AI inference failed, using heuristic fallback: %s", e)
+
+        # Heuristic fallback aligned with top macro features
+        btc_d4 = df["ai_feat_btc_dist_ema200_4h"].to_numpy()[cand_indices] if "ai_feat_btc_dist_ema200_4h" in df.columns else np.zeros(len(cand_indices))
+        btc_rsi = df["ai_feat_btc_rsi_1h"].to_numpy()[cand_indices] if "ai_feat_btc_rsi_1h" in df.columns else np.full(len(cand_indices), 50.0)
+        l_wick = df["ai_feat_lower_wick"].to_numpy()[cand_indices] if "ai_feat_lower_wick" in df.columns else np.zeros(len(cand_indices))
+        score = np.full(len(cand_indices), 0.54, dtype=np.float32)
+        score += np.where(btc_d4 > 0.0, 0.04, -0.05)
+        score += np.where(btc_rsi >= 48.0, 0.03, -0.05)
+        score += np.where(l_wick >= 0.30, 0.03, 0.0)
+        probs[cand_indices] = np.clip(score, 0.25, 0.85)
+        return probs
+
+    def _compute_nfi_long_regime_thresholds(self, df: DataFrame, indices: np.ndarray, is_losing_focus: np.ndarray) -> np.ndarray:
+        """Dynamic BTC-regime thresholds for NFI Original Long tags (strict for losing focus, tail-guard for dip-risk)."""
+        n_cand = len(indices)
+        btc_d4 = df["ai_feat_btc_dist_ema200_4h"].to_numpy()[indices] if "ai_feat_btc_dist_ema200_4h" in df.columns else np.zeros(n_cand)
+        btc_d1 = df["ai_feat_btc_dist_ema200_1h"].to_numpy()[indices] if "ai_feat_btc_dist_ema200_1h" in df.columns else np.zeros(n_cand)
+        btc_rsi = df["ai_feat_btc_rsi_1h"].to_numpy()[indices] if "ai_feat_btc_rsi_1h" in df.columns else np.full(n_cand, 50.0)
+
+        is_strong_bull = (btc_d4 > 0.0) & (btc_d1 > 0.01) & (btc_rsi >= 55.0)
+        is_bear_panic = (btc_d4 < 0.0) & (btc_d1 < -0.01) & (btc_rsi <= 45.0)
+        is_chop = (np.abs(btc_d1) <= 0.01) & (btc_rsi >= 45.0) & (btc_rsi <= 55.0)
+
+        # Strict thresholds for losing focus tags (3, 42, 144)
+        th_strict = np.full(n_cand, 0.55, dtype=np.float32)
+        th_strict = np.where(is_strong_bull, 0.52, th_strict)
+        th_strict = np.where(is_chop, 0.57, th_strict)
+        th_strict = np.where(is_bear_panic, 0.62, th_strict)
+
+        # Tail-guard thresholds for dip-risk tags (145, 46, 64, 163, 101, 103)
+        th_dip = np.full(n_cand, 0.48, dtype=np.float32)
+        th_dip = np.where(is_strong_bull, 0.42, th_dip)
+        th_dip = np.where(is_chop, 0.50, th_dip)
+        th_dip = np.where(is_bear_panic, 0.56, th_dip)
+
+        return np.where(is_losing_focus, th_strict, th_dip)
+
     def populate_entry_trend(self, df: DataFrame, metadata: dict) -> DataFrame:
         """
         Quy trình tạo tín hiệu vào lệnh chuẩn hóa:
@@ -725,6 +844,45 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         """
         # 1. Chạy tín hiệu Nostalgia gốc (Tất cả Long & Short gốc như 562)
         df = NostalgiaForInfinityX8.populate_entry_trend(self, df, metadata)
+
+        # 1.0. NFI Original Long AI Gatekeeper (Lọc các tag Long gốc hay thua lỗ / rủi ro đuôi cao)
+        if getattr(self, "enable_nfi_long_ai_gatekeeper", True) and "enter_long" in df.columns:
+            long_mask = (df["enter_long"] == 1).to_numpy()
+            if np.any(long_mask):
+                l_tags_raw = df["enter_tag"].fillna("").astype(str).to_numpy()
+                long_idxs = np.where(long_mask)[0]
+                target_all = self.long_ai_losing_focus_tags | self.long_ai_dip_risk_tags
+                guarded_mask = np.zeros(len(df), dtype=bool)
+                losing_focus_flags = []
+                guarded_idxs = []
+                for idx_l in long_idxs:
+                    toks = set(l_tags_raw[idx_l].split())
+                    if toks & target_all:
+                        guarded_mask[idx_l] = True
+                        guarded_idxs.append(idx_l)
+                        losing_focus_flags.append(bool(toks & self.long_ai_losing_focus_tags))
+                if guarded_idxs:
+                    g_idxs = np.array(guarded_idxs, dtype=np.int64)
+                    ai_long_probs = self._compute_nfi_long_ai_probability(df, guarded_mask)
+                    df["ai_long_prob"] = ai_long_probs
+                    req_th = self._compute_nfi_long_regime_thresholds(
+                        df, g_idxs, np.array(losing_focus_flags, dtype=bool)
+                    )
+                    veto_flags = ai_long_probs[g_idxs] < req_th
+                    if np.any(veto_flags):
+                        v_idxs = g_idxs[veto_flags]
+                        df.loc[v_idxs, "enter_long"] = 0
+                        df.loc[v_idxs, "enter_tag"] = ""
+                        pair = metadata.get("pair", "UNKNOWN")
+                        for vi, p_val, r_val in zip(v_idxs, ai_long_probs[v_idxs], req_th[veto_flags]):
+                            self.veto_audit_records.append({
+                                "date": str(df["date"].iloc[vi]) if "date" in df.columns else "",
+                                "pair": pair,
+                                "tag": l_tags_raw[vi],
+                                "ai_prob": float(p_val),
+                                "required_th": float(r_val),
+                                "status": "VETOED_NFI_LONG_AI",
+                            })
 
         # 1.1. AI Gatekeeper VETO cho tín hiệu Short Tag 562 gốc (Chống bẫy Late Breakdown Squeeze)
         # Khi coin đã rơi quá sâu (dist_e50_1h <= -4.4%) nhưng BTC 4h không rơi tự do (>= -2.0%):
@@ -1077,8 +1235,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         orig_tokens = set(str(orig_tag).split())
         if trade.is_short:
             hard_sl_threshold = -0.35
-        elif orig_tokens & {"3", "42"}:
+        elif orig_tokens & self.long_ai_losing_focus_tags:
             hard_sl_threshold = -0.46
+        elif orig_tokens & self.long_ai_dip_risk_tags:
+            hard_sl_threshold = -0.65
         else:
             hard_sl_threshold = -0.88
         if current_profit <= hard_sl_threshold:
@@ -1387,6 +1547,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         elite_long_tags = {"1", "2", "6", "42", "43", "44", "62", "64", "65", "141", "142"}
         if long_tag_tokens & {"3", "42"}:
             dca_cap_mult = 1.2
+        elif long_tag_tokens & {"144"}:
+            dca_cap_mult = 1.5
+        elif long_tag_tokens & self.long_ai_dip_risk_tags:
+            dca_cap_mult = 2.0
         elif (long_tag_tokens & risky_long_tags) and not (long_tag_tokens & elite_long_tags):
             dca_cap_mult = 2.0
         else:
@@ -1608,7 +1772,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                     vol_mult = 0.012 / atr_norm
                     vol_mult = float(np.clip(vol_mult, 0.75, 1.25))
 
-                # 3. Trục 2: AI Confidence Sizing (áp dụng khi có ai_short_prob)
+                # 3. Trục 2: AI Confidence Sizing (áp dụng khi có ai_short_prob hoặc ai_long_prob)
                 val_prob = last_c.get("ai_short_prob", None)
                 if val_prob is not None and not np.isnan(val_prob) and val_prob > 0:
                     p = float(val_prob)
@@ -1616,6 +1780,16 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                         ai_mult = 1.25
                     elif p < 0.60:
                         ai_mult = 0.85
+                elif side in ("long", "buy"):
+                    val_lprob = last_c.get("ai_long_prob", None)
+                    if val_lprob is not None and not np.isnan(val_lprob) and val_lprob > 0:
+                        lp = float(val_lprob)
+                        if lp >= 0.58:
+                            ai_mult = 1.10
+                        elif lp < 0.52:
+                            ai_mult = 0.75
+                        else:
+                            ai_mult = 0.90
 
         # 4. Open trades metrics:
         open_trades_list = Trade.get_open_trades() if Trade else []
