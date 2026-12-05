@@ -528,6 +528,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             df["ai_feat_btc_dist_ema200_4h"] = 0.0
 
         df["real_btc_rsi_1h"] = np.full(len(df), 50.0, dtype=np.float32)
+        df["real_btc_ret_1h"] = np.zeros(len(df), dtype=np.float32)
         if hasattr(self, "dp") and self.dp is not None and "date" in df.columns:
             try:
                 if not hasattr(self, "_btc_htf_feat_cache"):
@@ -540,11 +541,13 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                         b1 = raw_b1[["date", "close"]].copy()
                         b1["date"] = (pd.to_datetime(b1["date"], utc=True) + pd.Timedelta(hours=1)).dt.as_unit("ns")
                         b1["_btc_rsi_1h"] = ta.RSI(b1["close"].to_numpy(dtype=float), timeperiod=14).astype(np.float32)
+                        b1["_btc_ret_1h"] = b1["close"].pct_change(1).fillna(0.0).astype(np.float32)
                         self._btc_htf_feat_cache["k1"] = key1
-                        self._btc_htf_feat_cache["d1"] = b1[["date", "_btc_rsi_1h"]].sort_values("date")
+                        self._btc_htf_feat_cache["d1"] = b1[["date", "_btc_rsi_1h", "_btc_ret_1h"]].sort_values("date")
                     df_dt = pd.DataFrame({"date": pd.to_datetime(df["date"], utc=True).dt.as_unit("ns")})
                     m1 = pd.merge_asof(df_dt, self._btc_htf_feat_cache["d1"], on="date", direction="backward")
                     df["real_btc_rsi_1h"] = m1["_btc_rsi_1h"].fillna(50.0).to_numpy(dtype=np.float32)
+                    df["real_btc_ret_1h"] = m1["_btc_ret_1h"].fillna(0.0).to_numpy(dtype=np.float32)
             except Exception as _e_btc:
                 log.debug("BTC 1h real_rsi cache skipped: %s", _e_btc)
 
@@ -1647,6 +1650,16 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                             log.warning(
                                 "Circuit Breaker Triggered: Blocked %s Long entry at %s (Vol 1h ratio: %.1fx, 4h drop: %.1f%%)",
                                 pair, current_time, vol_ratio, drop_4h * 100.0,
+                            )
+                            return False
+
+                        # BTC Waterfall Macro Circuit Breaker (v15.2): Chỉ khóa mở mới Long khi BTC sập cực đoan
+                        real_btc_rsi = float(last_row.get("real_btc_rsi_1h", 50.0) or 50.0)
+                        real_btc_ret = float(last_row.get("real_btc_ret_1h", 0.0) or 0.0)
+                        if real_btc_rsi < 20.0 or real_btc_ret <= -0.035:
+                            log.warning(
+                                "BTC Waterfall Circuit Breaker: Blocked Long %s (%s) | real_btc_rsi_1h=%.1f | real_btc_ret_1h=%.2f%%",
+                                pair, entry_tag, real_btc_rsi, real_btc_ret * 100.0,
                             )
                             return False
 
