@@ -102,6 +102,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.15,
         "min_qvol_1h": 150_000.0,
+        "min_qvol_24h": 500_000.0,
     },
     "FX": {
         "min_atr_pct": 0.0003,
@@ -109,6 +110,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.15,
         "min_qvol_1h": 100_000.0,
+        "min_qvol_24h": 200_000.0,
     },
     "US_EQUITY": {
         "min_atr_pct": 0.0005,
@@ -116,6 +118,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.25,
         "min_qvol_1h": 250_000.0,
+        "min_qvol_24h": 500_000.0,
     },
     "ASIA_EQUITY": {
         "min_atr_pct": 0.0005,
@@ -123,6 +126,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.25,
         "min_qvol_1h": 200_000.0,
+        "min_qvol_24h": 250_000.0,
     },
     "PREMARKET": {
         "min_atr_pct": 0.0008,
@@ -130,6 +134,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.35,
         "min_qvol_1h": 200_000.0,
+        "min_qvol_24h": 300_000.0,
     },
     "CRYPTO_PROXY": {
         "min_atr_pct": 0.0010,
@@ -137,6 +142,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": True,
         "vwap_z_entry": 1.35,
         "min_qvol_1h": 300_000.0,
+        "min_qvol_24h": 500_000.0,
     },
     "LEVERAGED_ETF": {
         "min_atr_pct": 0.0010,
@@ -144,6 +150,7 @@ ASSET_CLASS_PARAMS: Dict[str, dict] = {
         "btc_gate": False,
         "vwap_z_entry": 1.40,
         "min_qvol_1h": 150_000.0,
+        "min_qvol_24h": 300_000.0,
     },
 }
 
@@ -283,6 +290,10 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         else:
             qvol = df["volume"] * df["close"]
         df["mm_quote_vol_1h"] = qvol.rolling(bph, min_periods=1).sum().astype(np.float32)
+        df["mm_quote_vol_24h"] = qvol.rolling(b24h, min_periods=1).sum().astype(np.float32)
+        df["mm_empty_ratio_24h"] = (
+            (df["volume"] <= 0).astype(np.float32).rolling(b24h, min_periods=1).mean().fillna(0.0).astype(np.float32)
+        )
 
         candle_range = (df["high"] - df["low"]).clip(lower=eps)
         clv = ((df["close"] - df["low"]) / candle_range).clip(0.0, 1.0)
@@ -438,6 +449,16 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             if k in df.columns and not np.isnan(v):
                 df.at[last_idx, k] = np.float32(v)
 
+    def _compute_tiered_volume_guard(self, df: DataFrame, params: dict) -> pd.Series:
+        """3-tier liquidity filter modeled after main: 24h integrity/macro, 1h active, bar-level guard."""
+        return (
+            (df["volume"] > 0)
+            & (df["mm_empty_ratio_24h"] <= 0.12)
+            & (df["mm_quote_vol_24h"] >= params.get("min_qvol_24h", 500_000.0))
+            & (df["mm_quote_vol_1h"] >= params["min_qvol_1h"])
+            & (df["mm_vol_surge_3"] >= 0.35)
+        )
+
     def _compute_long_candidates(self, df: DataFrame, asset_class: str) -> tuple:
         params = ASSET_CLASS_PARAMS.get(asset_class, ASSET_CLASS_PARAMS["US_EQUITY"])
         vwap_z_th = params["vwap_z_entry"]
@@ -445,8 +466,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         is_15m = ("_tf_bph" in df.columns) and (int(df["_tf_bph"].iloc[0]) == 4)
         max_atr = params["max_atr_pct"] * (1.75 if is_15m else 1.0)
         pre = (
-            (df["volume"] > 0)
-            & (df["mm_quote_vol_1h"] >= params["min_qvol_1h"])
+            self._compute_tiered_volume_guard(df, params)
             & (df["mm_atr_pct"] >= params["min_atr_pct"])
             & (df["mm_atr_pct"] <= max_atr)
             & (df["mm_atr_regime"] <= 2.2)
@@ -538,38 +558,38 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] > 0.0)
         )
 
-        # 902_TF_ABS_L: Strict uptrend exhaustion rebound (loosened bottlenecks)
+        # 902_TF_ABS_L: US-session COMMODITY/US_EQUITY oversold BB+MFI absorption in uptrend
+        is_us_or_cmd = asset_class in ("COMMODITY", "US_EQUITY")
         c902 = (
             pre
+            & is_us_or_cmd
             & self.tag_toggles.get("902", True)
-            & (df["mm_dist_ema200_1h"] >= 0.012)
-            & (df["mm_ema50_slope_1h"] >= 0.002)
-            & (df["mm_rsi_1h"] >= 50.0)
-            & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.15))
-            & (df["mm_bb_z_20"] <= -1.6)
-            & (df["mm_rsi_15m"] <= 36.0)
-            & (df["mm_mfi_14"] <= 35.0)
-            & (df["mm_lower_wick_ratio"] >= 0.30)
-            & (df["mm_rvol"] >= 1.3)
-            & (df["real_taker_buy_ratio"] >= 0.52)
+            & (df["tf_in_us_session"] == 1)
+            & (df["mm_dist_ema200_1h"] >= 0.005)
+            & (df["mm_ema50_slope_1h"] >= 0.0015)
+            & (df["mm_bb_z_20"] <= -1.7)
+            & (df["mm_mfi_14"] <= 32.0)
+            & (df["mm_lower_wick_ratio"] >= 0.35)
+            & (df["mm_rvol"] >= 1.5)
+            & (df["real_taker_buy_ratio"] >= 0.55)
             & (df["mm_ret_5m"] > 0.0)
         )
 
-        # 903_TF_FLS_L: Deep pullback in strong 1h uptrend (removed contradictory 1h CVD)
+        # 903_TF_FLS_L: Deep flush / bear-trap reclaim in strong 1h uptrend (symmetric to 953_TF_SQZ_S)
         c903 = (
             pre
             & self.tag_toggles.get("903", True)
-            & (df["mm_ema50_slope_1h"] >= 0.003)
-            & (df["mm_dist_ema200_1h"] >= 0.012)
+            & (df["mm_ema50_slope_1h"] >= 0.004)
+            & (df["mm_dist_ema200_1h"] >= 0.015)
             & (df["mm_rsi_1h"] >= 52.0)
             & (df["mm_rsi_1h"] <= 70.0)
-            & (df["mm_rsi_15m"] <= 42.0)
-            & (df["mm_mfi_14"] <= 40.0)
-            & (df["mm_vwap_z_4h"] <= -0.9)
-            & (df["mm_vwap_z_24h"] <= -0.6)
-            & (df["mm_lower_wick_ratio"] >= 0.28)
-            & (df["mm_rvol"] >= 1.3)
-            & (df["real_taker_buy_ratio"] >= 0.53)
+            & (df["mm_vwap_z_4h"] <= -1.4)
+            & (df["mm_bb_z_20"] <= -1.6)
+            & (df["mm_rsi_15m"] <= 35.0)
+            & (df["mm_mfi_14"] <= 34.0)
+            & (df["mm_lower_wick_ratio"] >= 0.35)
+            & (df["mm_rvol"] >= 1.5)
+            & (df["real_taker_buy_ratio"] >= 0.55)
             & (df["mm_ret_5m"] > 0.0)
         )
 
@@ -598,8 +618,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         is_15m = ("_tf_bph" in df.columns) and (int(df["_tf_bph"].iloc[0]) == 4)
         max_atr = params["max_atr_pct"] * (1.75 if is_15m else 1.0)
         pre = (
-            (df["volume"] > 0)
-            & (df["mm_quote_vol_1h"] >= params["min_qvol_1h"])
+            self._compute_tiered_volume_guard(df, params)
             & (df["mm_atr_pct"] >= params["min_atr_pct"])
             & (df["mm_atr_pct"] <= max_atr)
             & (df["mm_atr_regime"] <= 2.2)

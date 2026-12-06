@@ -37,12 +37,42 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
 
     futures_mode_leverage: float = 6.0
 
+    # Tag-tier stake multipliers (modeled after NostalgiaForInfinityX8 main strategy)
+    base_stake_ratio: float = 0.10
+    high_wr_mode_tags = {"951_TF_SFP_S", "903_TF_FLS_L"}
+    medium_wr_mode_tags = {"954_TF_GAP_S", "902_TF_ABS_L", "904_TF_NYO_L"}
+    standard_mode_tags = {"901_TF_SFP_L", "952_TF_DST_S", "953_TF_SQZ_S"}
+
+    high_wr_mode_stake_multiplier: float = 2.00
+    medium_wr_mode_stake_multiplier: float = 1.35
+    standard_mode_stake_multiplier: float = 0.85
+    max_single_trade_wallet_ratio: float = 0.25
+
     def __init__(self, config: dict) -> None:
         super().__init__(config)
         self.tradfi_signals = NostalgiaForInfinityX8_TradFiMMSignals(config)
         self._peak_equity: float = float((config or {}).get("dry_run_wallet", 200.0) or 200.0)
         fixed_val = (config or {}).get("tradfi_fixed_stake_amount")
         self.fixed_stake_amount: Optional[float] = float(fixed_val) if fixed_val is not None else None
+        self.tag_stake_overrides: dict = dict((config or {}).get("tradfi_tag_stake_multipliers") or {})
+
+    def _resolve_tag_stake_multiplier(self, entry_tag: Optional[str]) -> float:
+        """Resolve stake multiplier from entry tags using main-style tier matching."""
+        enter_tags = (entry_tag or "empty").split()
+        for t in enter_tags:
+            if t in self.tag_stake_overrides:
+                return float(self.tag_stake_overrides[t])
+        if all(c in self.high_wr_mode_tags for c in enter_tags) or any(
+            c in self.high_wr_mode_tags for c in enter_tags
+        ):
+            return self.high_wr_mode_stake_multiplier
+        if all(c in self.medium_wr_mode_tags for c in enter_tags) or any(
+            c in self.medium_wr_mode_tags for c in enter_tags
+        ):
+            return self.medium_wr_mode_stake_multiplier
+        if all(c in self.standard_mode_tags for c in enter_tags):
+            return self.standard_mode_stake_multiplier
+        return self.standard_mode_stake_multiplier
 
     def informative_pairs(self) -> List[Tuple[str, str]]:
         pairs = self.dp.current_whitelist() if self.dp else []
@@ -156,25 +186,19 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
             return float(proposed_stake)
 
         self._peak_equity = max(self._peak_equity, total_wallet)
-        base_stake = total_wallet * 0.57
+        base_stake = total_wallet * self.base_stake_ratio
 
         asset_class = classify_tradfi_asset(pair)
         class_mult = 0.60 if asset_class == "LEVERAGED_ETF" else 1.00
 
-        tag = str(entry_tag or "")
-        if "951_TF_SFP_S" in tag:
-            tag_mult = 1.45
-        elif any(t in tag for t in ("954_TF_GAP_S", "904_TF_NYO_L", "952_TF_DST_S")):
-            tag_mult = 1.00
-        else:
-            tag_mult = 0.75
+        tag_mult = self._resolve_tag_stake_multiplier(entry_tag)
 
         dd_pct = (self._peak_equity - total_wallet) / max(self._peak_equity, 1e-6)
         dd_mult = 0.70 if dd_pct >= 0.080 else 1.00
 
         stake = base_stake * class_mult * tag_mult * dd_mult
         lo = float(min_stake or 5.0)
-        hi = min(float(max_stake), total_wallet * 0.85)
+        hi = min(float(max_stake), total_wallet * self.max_single_trade_wallet_ratio)
         if hi < lo:
             return float(proposed_stake)
         return max(lo, min(stake, hi))

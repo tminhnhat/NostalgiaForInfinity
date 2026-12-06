@@ -19,8 +19,8 @@
   "tradfi_use_ai_gatekeeper": false,
   "mm_tradfi_toggles": {
     "901": true,
-    "902": false,
-    "903": false,
+    "902": true,
+    "903": true,
     "904": true,
     "951": true,
     "952": true,
