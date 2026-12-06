@@ -66,11 +66,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "803": True,
             # Smart Money v4 tags (independent AI Gatekeeper v4)
             "811": True,
-            "812": False,  # Disabled: -27.93 USDT (57.1% WR) on 365d fixed-stake 73p
+            "812": False,  # Disabled: -23.04 USDT even after calibrated exit/SL (-27.93 baseline)
             "813": True,
             "814": True,
             # v13.7 Core short tags (AI v2 - untouched)
-            "851": False,  # Disabled: -16.50 USDT (83.7% WR, negative skew) on 365d fixed-stake 73p
+            "851": False,  # Disabled: -2.64 USDT even after -18% SL & taker filter (-16.50 baseline)
             "852": True,
             "853": True,
             # Smart Money Short v4 tags (independent AI Gatekeeper v4)
@@ -661,6 +661,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.long_ai_v4["features"]
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
                 th_map = dict(self.long_ai_v4.get("thresholds", {0: 0.60, 1: 0.58, 2: 0.60, 3: 0.60}))
+                th_map[1] = max(float(th_map.get(1, 0.60)), 0.66)
                 th_map[2] = max(float(th_map.get(2, 0.60)), 0.854)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
@@ -698,8 +699,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rsi_15m"] > 65.0)
                 & (df["mm_rvol"] >= 2.2)
             )
-            # 851_MM_AI (reference tag - untouched)
-            c851 = s_pre & self.tag_toggles.get("851", True) & (df["mm_dist_swing_high_24h"] <= 0.015) & (df["mm_upper_wick_ratio"] >= 0.45) & (df["mm_rvol"] >= 2.8) & (df["mm_dist_ema200_1h"] < 0.02)
+            # 851_MM_AI (optimized: require seller taker dominance to avoid buyer-driven squeezes)
+            c851 = s_pre & self.tag_toggles.get("851", True) & (df["mm_dist_swing_high_24h"] <= 0.015) & (df["mm_upper_wick_ratio"] >= 0.45) & (df["mm_rvol"] >= 2.8) & (df["mm_dist_ema200_1h"] < 0.02) & (df["real_taker_buy_ratio"] <= 0.52)
             c852 = (
                 s_pre
                 & self.tag_toggles.get("852", True)
@@ -738,7 +739,12 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
                 feats = self.short_ai["features"]
                 probs = self.short_ai["model"].predict_proba(df.loc[cand_idx, feats])[:, 1]
-                passed_idx = cand_idx[probs >= self.ai_short_threshold]
+                req_short_th = np.where(
+                    c851.loc[cand_idx].to_numpy(),
+                    max(float(self.ai_short_threshold), 0.85),
+                    float(self.ai_short_threshold),
+                )
+                passed_idx = cand_idx[probs >= req_short_th]
                 last_s_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
@@ -841,11 +847,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
         # Keep reference tags 802_MM_AI & 851_MM_AI on exact Exit v1;
         # apply calibrated exits for 852_MM_AI / 853_MM_AI / 801_MM_AI / 803_MM_AI.
-        is_opt_short = trade.is_short and (("852_MM_AI" in orig_tag) or ("853_MM_AI" in orig_tag))
+        is_opt_short = trade.is_short and (("852_MM_AI" in orig_tag) or ("853_MM_AI" in orig_tag) or ("851_MM_AI" in orig_tag))
         is_opt_801 = (not trade.is_short) and ("801_MM_AI" in orig_tag)
         is_opt_803 = (not trade.is_short) and ("803_MM_AI" in orig_tag)
         is_sm_calibrated = any(
-            t in orig_tag for t in ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
+            t in orig_tag for t in ("812_MM_SQZ_L", "813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
         )
         is_sm_momentum = any(t in orig_tag for t in ("812_MM_SQZ_L", "862_MM_SQZ_S", "864_MM_CAS_S"))
         is_sm_sfp = any(t in orig_tag for t in ("811_MM_SFP_L", "861_MM_SFP_S"))
@@ -941,8 +947,13 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                             if current_rate <= float(vw):
                                 return f"exit_mm_vwap_reversion ( {orig_tag})"
 
-            # 3. Tighter Short Hard SL (-28% ROE) & Max Duration (72h)
-            if current_profit <= -0.28:
+            # 3. Tighter Short Hard SL (-18% ROE + 12h timestop for 851_MM_AI; -28% ROE for 852/853)
+            if "851_MM_AI" in orig_tag:
+                if current_profit <= -0.18:
+                    return f"exit_mm_short_hard_sl ( {orig_tag})"
+                if dur_hours >= 12.0 and current_profit <= -0.05:
+                    return f"exit_mm_short_timestop_12h ( {orig_tag})"
+            elif current_profit <= -0.28:
                 return f"exit_mm_short_hard_sl ( {orig_tag})"
             if dur_hours >= 72.0:
                 return f"exit_mm_short_max_72h ( {orig_tag})"

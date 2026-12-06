@@ -63,7 +63,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     tag_toggles: dict = {
         "120": False,  # 0% WR trong 240d baseline (RENDER -25.96 USDT)
         "4": False,    # 50% WR, kỳ vọng âm nặng (-178.08 USDT trong 240d baseline)
-        "542": False,  # 40% WR (-32.62 USDT) trên 200p & 33.3% WR (-13.83 USDT) trên 73p
+        "542": False,  # Disabled: -6.27 USDT even after -15% SL & AI>=0.65 (-13.83 baseline)
     }
 
     # Toggles cho từng điều kiện Short custom (tương tự short_entry_signal_params của Nostalgia gốc)
@@ -768,6 +768,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         thresholds = np.where(is_bear_panic, 0.48, thresholds)
         thresholds = np.where(is_chop, 0.58, thresholds)
 
+        if "enter_tag" in df.columns:
+            tags_arr = df.loc[indices, "enter_tag"].astype(str).to_numpy()
+            is_542 = np.array(["542" in t.split() for t in tags_arr], dtype=bool)
+            thresholds = np.where(is_542, np.maximum(thresholds, 0.65), thresholds)
+
         return thresholds
 
     def _compute_nfi_long_ai_probability(self, df: DataFrame, candidate_mask: np.ndarray) -> np.ndarray:
@@ -1238,7 +1243,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         # -> Sàn Binance TUYỆT ĐỐI không bao giờ có thể chạm vào lệnh để cưỡng chế thanh lý!
         orig_tokens = set(str(orig_tag).split())
         if trade.is_short:
-            hard_sl_threshold = -0.35
+            hard_sl_threshold = -0.15 if "542" in orig_tokens else -0.35
         elif orig_tokens & self.long_ai_losing_focus_tags:
             hard_sl_threshold = -0.46
         elif orig_tokens & self.long_ai_dip_risk_tags:
