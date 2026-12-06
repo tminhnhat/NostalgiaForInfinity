@@ -66,6 +66,19 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         "542": False,  # Disabled: -6.27 USDT even with order-flow gate & -15% SL
     }
 
+    # Liquidity-Tiered Entry Tag Routing & Sizing (3 Tiers based on rolling 24h quote volume)
+    enable_liquidity_tier_routing: bool = True
+    tier1_min_vol_24h: float = 40_000_000.0
+    tier2_min_vol_24h: float = 12_000_000.0
+    tier2_blocked_tokens: set = {"42", "605", "852_MM_AI", "862_MM_SQZ_S", "814_MM_FLS_L", "864_MM_CAS_S", "803_MM_AI"}
+    tier3_sniper_long_tokens: set = {
+        "1", "2", "5", "6", "43", "44", "61", "62", "63", "64", "65",
+        "141", "142", "143", "144", "145", "161", "162", "163", "173", "802_MM_AI",
+    }
+    tier3_sniper_short_tokens: set = {
+        "562", "861_MM_SFP_S", "863_MM_DST_S", "702", "703", "711", "712", "713", "725", "731", "747",
+    }
+
     # Toggles cho từng điều kiện Short custom (tương tự short_entry_signal_params của Nostalgia gốc)
     custom_short_signal_params: dict = {
         "custom_short_701_enable": True,
@@ -1141,6 +1154,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                         df.loc[veto_542, "enter_tag"] = ""
 
         df = self._apply_tag_toggles(df)
+        df = self._apply_liquidity_tiered_tag_routing(df)
 
         ohlcv_cols = {"date", "open", "high", "low", "close", "volume"}
         f_cols = [c for c in df.select_dtypes(include=["float64"]).columns if c not in ohlcv_cols]
@@ -1157,6 +1171,50 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                     df[c] = df[c].astype(np.int16)
                 else:
                     df[c] = df[c].astype(np.int32)
+
+        return df
+
+    def _apply_liquidity_tiered_tag_routing(self, df: DataFrame) -> DataFrame:
+        """Route entry tags by rolling 24h quote volume into 3 liquidity tiers."""
+        if "close" not in df.columns or "volume" not in df.columns:
+            return df
+        vol_24h = (df["close"].astype(np.float64) * df["volume"].astype(np.float64)).rolling(288, min_periods=12).sum()
+        df["pair_vol_24h_usdt"] = vol_24h.fillna(0.0).astype(np.float32)
+
+        if not getattr(self, "enable_liquidity_tier_routing", True) or "enter_tag" not in df.columns:
+            return df
+
+        t1_min = float(getattr(self, "tier1_min_vol_24h", 40_000_000.0))
+        t2_min = float(getattr(self, "tier2_min_vol_24h", 12_000_000.0))
+        t2_blocked = getattr(self, "tier2_blocked_tokens", set())
+        t3_long_ok = getattr(self, "tier3_sniper_long_tokens", set())
+        t3_short_ok = getattr(self, "tier3_sniper_short_tokens", set())
+
+        v24 = df["pair_vol_24h_usdt"].to_numpy()
+        tags_arr = df["enter_tag"].fillna("").astype(str).to_numpy()
+
+        for col, is_long in (("enter_long", True), ("enter_short", False)):
+            if col not in df.columns:
+                continue
+            active_idx = np.where((df[col].to_numpy() == 1) & (v24 < t1_min))[0]
+            if len(active_idx) == 0:
+                continue
+            veto_indices = []
+            for idx in active_idx:
+                raw_tag = tags_arr[idx].strip()
+                if not raw_tag:
+                    continue
+                toks = {t.replace("_AI_PASS", "") for t in raw_tag.split() if t}
+                if v24[idx] >= t2_min:
+                    if toks & t2_blocked:
+                        veto_indices.append(idx)
+                else:
+                    sniper_ok = t3_long_ok if is_long else t3_short_ok
+                    if not (toks & sniper_ok):
+                        veto_indices.append(idx)
+            if veto_indices:
+                df.iloc[veto_indices, df.columns.get_loc(col)] = 0
+                df.iloc[veto_indices, df.columns.get_loc("enter_tag")] = ""
 
         return df
 
@@ -1925,6 +1983,20 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             )
             sm_cap_mult = 0.70 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
             max_allowed_stake = min(max_allowed_stake, sm_cap_mult * raw_proposed)
+
+        # Liquidity-Tiered Sizing Multiplier (Tier 1: 1.0x, Tier 2: 0.90x, Tier 3: 0.70x)
+        if getattr(self, "enable_liquidity_tier_routing", True) and last_c is not None:
+            v24_val = last_c.get("pair_vol_24h_usdt", None)
+            if v24_val is not None and not np.isnan(v24_val):
+                v24f = float(v24_val)
+                if v24f < float(getattr(self, "tier2_min_vol_24h", 12_000_000.0)):
+                    tier_liq_mult = 0.70
+                elif v24f < float(getattr(self, "tier1_min_vol_24h", 40_000_000.0)):
+                    tier_liq_mult = 0.90
+                else:
+                    tier_liq_mult = 1.00
+                target_stake *= tier_liq_mult
+                max_allowed_stake *= tier_liq_mult
 
         min_allowed_stake = max(5.0, 0.30 * raw_proposed)
 
