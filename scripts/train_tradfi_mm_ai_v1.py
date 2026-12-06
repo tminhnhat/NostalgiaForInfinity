@@ -12,6 +12,7 @@ Train dedicated LightGBM AI Gatekeepers (Long & Short) for Binance TradFi Perpet
 from __future__ import annotations
 
 import glob
+import json
 import pathlib
 import pickle
 from typing import Dict, List, Tuple
@@ -20,6 +21,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import TimeSeriesSplit
 
 from NostalgiaForInfinityX8_TradFiMMSignals import (
     ALL_TRADIFI_BASES,
@@ -30,11 +32,7 @@ from NostalgiaForInfinityX8_TradFiMMSignals import (
 FEATURES: List[str] = [
     "mm_setup_type",
     "tf_asset_class_id",
-    "tf_in_us_session",
-    "tf_in_asia_session",
-    "tf_in_metals_session",
     "tf_is_off_hours",
-    "mm_quote_vol_1h",
     "mm_rvol",
     "mm_vol_surge_3",
     "mm_atr_pct",
@@ -44,39 +42,18 @@ FEATURES: List[str] = [
     "mm_absorption",
     "real_taker_buy_ratio",
     "real_cvd_12_norm",
-    "real_cvd_48_norm",
-    "real_cvd_div_long",
-    "real_cvd_div_short",
     "mm_vwap_z_4h",
     "mm_vwap_z_24h",
     "mm_dist_vwap_24h",
-    "mm_dist_swing_low_24h",
-    "mm_dist_swing_high_24h",
     "mm_close_pos_24h",
     "mm_bb_z_20",
-    "mm_bb_width_20",
     "mm_mfi_14",
-    "mm_ret_5m",
-    "mm_ret_15m",
     "mm_ret_1h",
     "mm_ret_4h",
-    "mm_ret_24h",
     "mm_rsi_15m",
     "mm_rsi_1h",
     "mm_dist_ema200_1h",
     "mm_ema50_slope_1h",
-    "funding_rate",
-    "funding_rate_z",
-    "log_oi_usdt",
-    "oi_chg_15m",
-    "oi_chg_1h",
-    "oi_chg_4h",
-    "oi_to_vol_ratio",
-    "top_pos_ls",
-    "retail_ls",
-    "whale_vs_retail_div",
-    "top_pos_ls_chg_1h",
-    "metrics_taker_ls",
 ]
 
 LEVERAGE = 6.0
@@ -91,13 +68,13 @@ def simulate_exit_roe(
     entry_idx: int,
     is_short: bool,
 ) -> float:
-    """Simulate exact check_tradfi_exit forward up to 288 bars (24h)."""
+    """Simulate exact 15m check_tradfi_exit forward up to 96 bars (24h)."""
     open_rate = float(close_arr[entry_idx])
     best_rate = open_rate
-    end_idx = min(len(close_arr) - 1, entry_idx + 288)
+    end_idx = min(len(close_arr) - 1, entry_idx + 96)
     for j in range(entry_idx + 1, end_idx + 1):
         bars = j - entry_idx
-        dur_h = bars * 5.0 / 60.0
+        dur_h = bars * 15.0 / 60.0
         hi = float(high_arr[j])
         lo = float(low_arr[j])
         cl = float(close_arr[j])
@@ -114,18 +91,20 @@ def simulate_exit_roe(
             worst_roe = (lo - open_rate) / open_rate * LEVERAGE
             cur_roe = (cl - open_rate) / open_rate * LEVERAGE
 
-        if worst_roe <= -0.075:
-            return -0.075 - FEE_ROE
+        if worst_roe <= -0.13:
+            return -0.13 - FEE_ROE
         if mfe_roe >= 0.24 and cur_roe <= mfe_roe - 0.05 and cur_roe >= 0.16:
             return cur_roe - FEE_ROE
-        if mfe_roe >= 0.15 and cur_roe <= 0.115 and cur_roe >= 0.095:
+        if mfe_roe >= 0.14 and cur_roe <= 0.105 and cur_roe >= 0.085:
             return cur_roe - FEE_ROE
-        if mfe_roe >= 0.095 and cur_roe <= 0.070 and cur_roe >= 0.055:
+        if mfe_roe >= 0.090 and cur_roe <= 0.068 and cur_roe >= 0.052:
             return cur_roe - FEE_ROE
-        if (cur_roe >= 0.065 or (cur_roe >= 0.045 and dur_h >= 3.0)) and np.isfinite(vw):
+        if mfe_roe >= 0.075 and cur_roe <= 0.025 and cur_roe >= 0.015:
+            return cur_roe - FEE_ROE
+        if (cur_roe >= 0.060 or (cur_roe >= 0.040 and dur_h >= 4.0)) and np.isfinite(vw):
             if (not is_short and cl >= vw) or (is_short and cl <= vw):
                 return cur_roe - FEE_ROE
-        if dur_h >= 6.0 and cur_roe <= -0.025:
+        if dur_h >= 8.0 and cur_roe <= -0.035:
             return cur_roe - FEE_ROE
 
     final_cl = float(close_arr[end_idx])
@@ -134,8 +113,10 @@ def simulate_exit_roe(
 
 
 def build_datasets() -> Tuple[pd.DataFrame, pd.DataFrame]:
-    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
-    files = sorted(glob.glob("user_data/data/binance/futures/*-5m-futures.feather"))
+    cfg = json.load(open("configs/tradfi_backtest_config.json"))
+    wl = set(cfg["exchange"]["pair_whitelist"]) - set(cfg["exchange"]["pair_blacklist"])
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": True})
+    files = sorted(glob.glob("user_data/data/binance/futures/*-15m-futures.feather"))
     long_rows: List[dict] = []
     short_rows: List[dict] = []
 
@@ -144,11 +125,15 @@ def build_datasets() -> Tuple[pd.DataFrame, pd.DataFrame]:
         if base not in ALL_TRADIFI_BASES:
             continue
         pair = f"{base}/USDT:USDT"
+        if pair not in wl:
+            continue
         asset_class = classify_tradfi_asset(pair)
+        if asset_class == "LEVERAGED_ETF":
+            continue
         df = pd.read_feather(fp)
         if len(df) < 400:
             continue
-        df = sig.populate_indicators(df, {"pair": pair}, dp=None, is_live_mode=False)
+        df = sig.populate_indicators(df, {"pair": pair}, dp=None, is_live_mode=False, timeframe="15m")
 
         c901, c902, c903, c904 = sig._compute_long_candidates(df, asset_class)
         c951, c952, c953, c954 = sig._compute_short_candidates(df, asset_class)
@@ -192,63 +177,75 @@ def build_datasets() -> Tuple[pd.DataFrame, pd.DataFrame]:
 
 def train_side(df: pd.DataFrame, side: str, out_path: str) -> None:
     df = df.sort_values("date").reset_index(drop=True)
-    split_val = pd.Timestamp("2026-09-15", tz="UTC")
-    split_oos = pd.Timestamp("2026-10-01", tz="UTC")
+    max_dt = df["date"].max()
+    min_dt = max_dt - pd.Timedelta(days=365)
+    df = df[df["date"] >= min_dt].reset_index(drop=True)
 
-    tr = df[df["date"] < split_val]
-    va = df[(df["date"] >= split_val) & (df["date"] < split_oos)]
-    oos = df[df["date"] >= split_oos]
-
-    model = lgb.LGBMClassifier(
-        n_estimators=280,
+    # 5-fold TimeSeriesSplit for honest Out-of-Fold (OOF) evaluation across latest 365d
+    tscv = TimeSeriesSplit(n_splits=5)
+    oof_probs = np.full(len(df), np.nan, dtype=np.float64)
+    lgb_params = dict(
+        n_estimators=140,
         learning_rate=0.03,
-        max_depth=4,
-        num_leaves=15,
+        max_depth=2,
+        num_leaves=4,
         min_child_samples=40,
         subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=1.0,
-        reg_lambda=2.0,
+        colsample_bytree=0.75,
+        reg_alpha=2.0,
+        reg_lambda=5.0,
         random_state=42,
         verbose=-1,
     )
-    model.fit(tr[FEATURES], tr["label"])
+    for tr_idx, va_idx in tscv.split(df):
+        if len(tr_idx) < 50 or df.iloc[tr_idx]["label"].nunique() < 2:
+            continue
+        m_cv = lgb.LGBMClassifier(**lgb_params)
+        m_cv.fit(df.iloc[tr_idx][FEATURES], df.iloc[tr_idx]["label"])
+        oof_probs[va_idx] = m_cv.predict_proba(df.iloc[va_idx][FEATURES])[:, 1]
 
-    va_probs = model.predict_proba(va[FEATURES])[:, 1] if len(va) > 0 else np.array([])
-    oos_probs = model.predict_proba(oos[FEATURES])[:, 1] if len(oos) > 0 else np.array([])
-    auc_oos = roc_auc_score(oos["label"], oos_probs) if len(oos) > 10 and oos["label"].nunique() > 1 else 0.5
+    valid_oof = np.isfinite(oof_probs)
+    auc_cv = (
+        roc_auc_score(df.loc[valid_oof, "label"], oof_probs[valid_oof])
+        if valid_oof.sum() > 20 and df.loc[valid_oof, "label"].nunique() > 1
+        else 0.5
+    )
 
-    # Calibrate per-setup threshold on validation split for positive expectancy
+    # Calibrate per-setup thresholds on OOF predictions (no leakage)
     thresholds: Dict[int, float] = {}
     for s in (0, 1, 2, 3):
-        mask_s = (va["mm_setup_type"] == s).to_numpy() if len(va) > 0 else np.array([], dtype=bool)
-        best_th = 0.62
+        mask_s = valid_oof & (df["mm_setup_type"].to_numpy() == s)
+        best_th = 0.65
         best_score = -1e9
         if mask_s.sum() >= 15:
-            p_s = va_probs[mask_s]
-            r_s = va.loc[mask_s, "roe"].to_numpy()
-            for th in np.arange(0.50, 0.80, 0.02):
+            p_s = oof_probs[mask_s]
+            r_s = df.loc[mask_s, "roe"].to_numpy()
+            for th in np.arange(0.45, 0.80, 0.02):
                 sel = p_s >= th
-                if sel.sum() >= 8:
+                if sel.sum() >= 10:
                     tot_roe = float(r_s[sel].sum())
                     wr = float((r_s[sel] > 0).mean())
-                    score = tot_roe + (wr - 0.55) * 2.0
-                    if score > best_score:
-                        best_score = score
-                        best_th = float(round(th, 2))
+                    if tot_roe > 0 and wr >= 0.60:
+                        score = tot_roe + (wr - 0.60) * 2.0
+                        if score > best_score:
+                            best_score = score
+                            best_th = float(round(th, 2))
         thresholds[s] = best_th
 
-    # Evaluate on Pure OOS
-    req = np.array([thresholds[int(s)] for s in oos["mm_setup_type"]], dtype=np.float32) if len(oos) > 0 else np.array([])
-    keep = oos_probs >= req if len(oos) > 0 else np.array([], dtype=bool)
-    oos_kept = oos.iloc[keep] if len(oos) > 0 else oos
-    wr_all = float((oos["roe"] > 0).mean() * 100) if len(oos) > 0 else 0.0
-    wr_kept = float((oos_kept["roe"] > 0).mean() * 100) if len(oos_kept) > 0 else 0.0
-    avg_kept = float(oos_kept["roe"].mean() * 100) if len(oos_kept) > 0 else 0.0
+    req = np.array([thresholds[int(s)] for s in df.loc[valid_oof, "mm_setup_type"]], dtype=np.float32)
+    keep = oof_probs[valid_oof] >= req
+    oof_kept = df.loc[valid_oof].iloc[keep]
+    wr_all = float((df.loc[valid_oof, "roe"] > 0).mean() * 100) if valid_oof.sum() > 0 else 0.0
+    wr_kept = float((oof_kept["roe"] > 0).mean() * 100) if len(oof_kept) > 0 else 0.0
+    avg_kept = float(oof_kept["roe"].mean() * 100) if len(oof_kept) > 0 else 0.0
+
+    # Fit final production model on 100% of latest 365 days
+    model = lgb.LGBMClassifier(**lgb_params)
+    model.fit(df[FEATURES], df["label"])
 
     print(
-        f"[{side}] Train={len(tr)} Val={len(va)} OOS={len(oos)} | "
-        f"OOS AUC={auc_oos:.4f} | Raw WR={wr_all:.1f}% -> AI Kept={len(oos_kept)} WR={wr_kept:.1f}% AvgROE={avg_kept:+.2f}% | "
+        f"[{side}] Total365d={len(df)} ({min_dt.strftime('%Y-%m-%d')}..{max_dt.strftime('%Y-%m-%d')}) | "
+        f"CV-OOF={valid_oof.sum()} AUC={auc_cv:.4f} | Raw WR={wr_all:.1f}% -> AI Kept={len(oof_kept)} WR={wr_kept:.1f}% AvgROE={avg_kept:+.2f}% | "
         f"Thresholds={thresholds}"
     )
 
@@ -259,7 +256,7 @@ def train_side(df: pd.DataFrame, side: str, out_path: str) -> None:
                 "model": model,
                 "features": FEATURES,
                 "thresholds": thresholds,
-                "auc_oos": auc_oos,
+                "auc_oos": float(auc_cv),
             },
             f,
         )

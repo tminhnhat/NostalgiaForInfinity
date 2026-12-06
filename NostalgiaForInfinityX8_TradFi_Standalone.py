@@ -156,23 +156,25 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
             return float(proposed_stake)
 
         self._peak_equity = max(self._peak_equity, total_wallet)
-        base_stake = total_wallet * 0.10
+        base_stake = total_wallet * 0.57
 
         asset_class = classify_tradfi_asset(pair)
         class_mult = 0.60 if asset_class == "LEVERAGED_ETF" else 1.00
 
         tag = str(entry_tag or "")
-        if any(t in tag for t in ("902_TF_ABS_L", "952_TF_DST_S", "901_TF_SFP_L", "951_TF_SFP_S")):
-            tag_mult = 1.15
+        if "951_TF_SFP_S" in tag:
+            tag_mult = 1.45
+        elif any(t in tag for t in ("954_TF_GAP_S", "904_TF_NYO_L", "952_TF_DST_S")):
+            tag_mult = 1.00
         else:
-            tag_mult = 0.95
+            tag_mult = 0.75
 
         dd_pct = (self._peak_equity - total_wallet) / max(self._peak_equity, 1e-6)
-        dd_mult = 0.65 if dd_pct >= 0.035 else 1.00
+        dd_mult = 0.70 if dd_pct >= 0.080 else 1.00
 
         stake = base_stake * class_mult * tag_mult * dd_mult
         lo = float(min_stake or 5.0)
-        hi = min(float(max_stake), total_wallet * 0.16)
+        hi = min(float(max_stake), total_wallet * 0.85)
         if hi < lo:
             return float(proposed_stake)
         return max(lo, min(stake, hi))

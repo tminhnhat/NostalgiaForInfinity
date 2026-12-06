@@ -18,14 +18,14 @@
   "tradfi_include_leveraged_etfs": false,
   "tradfi_use_ai_gatekeeper": false,
   "mm_tradfi_toggles": {
-    "901": false,
+    "901": true,
     "902": false,
     "903": false,
-    "904": false,
+    "904": true,
     "951": true,
-    "952": false,
-    "953": false,
-    "954": false
+    "952": true,
+    "953": true,
+    "954": true
   },
   "pairlists": [
     {
@@ -321,10 +321,13 @@
       "JNJ/USDT:USDT",
       "MEDIATEK/USDT:USDT",
       "MELI/USDT:USDT",
+      "NATGAS/USDT:USDT",
       "NIO/USDT:USDT",
       "NU/USDT:USDT",
       "OXY/USDT:USDT",
+      "PAXG/USDT:USDT",
       "PFE/USDT:USDT",
+      "SAMSUNG/USDT:USDT",
       "SMR/USDT:USDT",
       "SOXX/USDT:USDT",
       "XIAOMI/USDT:USDT"

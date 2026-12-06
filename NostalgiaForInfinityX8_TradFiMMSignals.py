@@ -449,79 +449,143 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_quote_vol_1h"] >= params["min_qvol_1h"])
             & (df["mm_atr_pct"] >= params["min_atr_pct"])
             & (df["mm_atr_pct"] <= max_atr)
+            & (df["mm_atr_regime"] <= 2.2)
             & (df["mm_rsi_1h"] >= 25.0)
             & (df["mm_dist_ema200_1h"] >= -0.025)
         )
         if params["btc_gate"]:
             pre = pre & (df["btc_ret_1h"] >= -0.025)
 
-        # 901_TF_SFP_L: Stop-hunt sweep below 12h swing low + capitulation + 1h slope guard
+        # 901_TF_SFP_L: Stop-hunt sweep below 12h swing low strictly inside confirmed 1h uptrend
         sweep_low = (df["low"] < df["mm_prev_sw_low_12h"]) & (df["close"] > df["mm_prev_sw_low_12h"])
-        cap_ok = (df["oi_chg_15m"] <= -0.005) | (df["mm_rsi_15m"] <= 34.0)
-        c901 = (
-            pre
-            & self.tag_toggles.get("901", True)
-            & sweep_low
-            & cap_ok
-            & (df["mm_rsi_15m"] <= 38.0)
-            & (df["mm_ema50_slope_1h"] >= -0.001)
-            & (df["mm_lower_wick_ratio"] >= 0.45)
-            & (df["mm_rvol"] >= 2.0)
-            & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.50))
-            & (df["real_taker_buy_ratio"] >= 0.56)
-            & (df["mm_ret_5m"] > 0.0)
-        )
-
-        # 902_TF_ABS_L: Deep institutional absorption + green reversal + bullish CVD divergence
-        whale_ok = df["whale_vs_retail_div"].isna() | (df["whale_vs_retail_div"] > 0.05)
-        c902 = (
-            pre
-            & self.tag_toggles.get("902", True)
-            & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.85))
-            & (df["mm_vwap_z_24h"] >= -4.8)
-            & (df["mm_rsi_15m"] <= 32.0)
-            & (df["mm_rvol"] >= 1.8)
-            & (df["mm_lower_wick_ratio"] >= 0.30)
-            & (df["mm_absorption"] >= 3.0)
-            & (df["real_cvd_div_long"] > 0.020)
-            & (df["real_taker_buy_ratio"] >= 0.54)
-            & (df["mm_ret_5m"] > 0.0)
-            & whale_ok
-        )
-
-        # 903_TF_FLS_L: Extreme OI leverage flush + funding reset + green reversal
-        oi_flush = (df["oi_chg_1h"] <= -0.035) | (df["oi_chg_15m"] <= -0.025)
-        fund_reset = (df["funding_rate_z"] <= -1.0) | (df["funding_rate"] <= -0.0001) | (df["funding_rate"] == 0.0)
-        c903 = (
-            pre
-            & self.tag_toggles.get("903", True)
-            & oi_flush
-            & fund_reset
-            & (df["mm_rvol"] >= 2.0)
-            & (df["mm_lower_wick_ratio"] >= 0.35)
-            & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.60))
-            & (df["real_taker_buy_ratio"] >= 0.56)
-            & (df["mm_ret_5m"] > 0.0)
-        )
-
-        # 904_TF_NYO_L: Cash-session institutional trend pullback (strictly aligned with 1h/4h)
+        cap_ok = (df["oi_chg_15m"] <= -0.005) | (df["mm_rsi_15m"] <= 36.0)
         if asset_class == "ASIA_EQUITY":
             in_cash_open = df["tf_in_asia_session"] == 1
         elif asset_class == "COMMODITY":
             in_cash_open = (df["tf_in_metals_session"] == 1) | (df["tf_in_us_session"] == 1)
         else:
             in_cash_open = df["tf_in_us_session"] == 1
+
+        oi_flush = (df["oi_chg_1h"] <= -0.035) | (df["oi_chg_15m"] <= -0.025)
+        fund_reset = (df["funding_rate_z"] <= -1.0) | (df["funding_rate"] <= -0.0001) | (df["funding_rate"] == 0.0)
+        whale_ok = df["whale_vs_retail_div"].isna() | (df["whale_vs_retail_div"] > 0.10)
+
+        if self.use_ai_gatekeeper:
+            c901 = (
+                pre
+                & self.tag_toggles.get("901", True)
+                & sweep_low
+                & (df["mm_dist_ema200_1h"] >= -0.005)
+                & (df["mm_ema50_slope_1h"] >= -0.001)
+                & (df["mm_bb_z_20"] <= -1.3)
+                & (df["mm_mfi_14"] <= 40.0)
+                & (df["mm_lower_wick_ratio"] >= 0.28)
+                & (df["mm_rvol"] >= 1.2)
+                & (df["real_taker_buy_ratio"] >= 0.52)
+                & (df["mm_ret_5m"] > 0.0)
+            )
+            c902 = (
+                pre
+                & self.tag_toggles.get("902", True)
+                & (df["mm_dist_ema200_1h"] >= -0.010)
+                & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.50))
+                & (df["mm_rsi_15m"] <= 38.0)
+                & (df["mm_mfi_14"] <= 38.0)
+                & (df["mm_lower_wick_ratio"] >= 0.25)
+                & (df["real_cvd_12_norm"] > 0.008)
+                & (df["real_taker_buy_ratio"] >= 0.52)
+                & (df["mm_ret_5m"] > 0.0)
+            )
+            c903 = (
+                pre
+                & self.tag_toggles.get("903", True)
+                & (df["mm_ema50_slope_1h"] >= 0.003)
+                & (df["mm_dist_ema200_1h"] >= 0.010)
+                & (df["mm_rsi_1h"] >= 50.0)
+                & (df["mm_rsi_15m"] <= 48.0)
+                & (df["mm_vwap_z_4h"] >= -1.4)
+                & (df["mm_vwap_z_4h"] <= -0.15)
+                & (df["mm_lower_wick_ratio"] >= 0.22)
+                & (df["real_taker_buy_ratio"] >= 0.54)
+                & (df["mm_ret_5m"] > 0.0)
+            )
+            c904 = (
+                pre
+                & self.tag_toggles.get("904", True)
+                & in_cash_open
+                & (df["mm_ema50_slope_1h"] >= 0.002)
+                & (df["mm_dist_ema200_1h"] >= 0.005)
+                & (df["mm_vwap_z_4h"] >= -1.2)
+                & (df["mm_vwap_z_4h"] <= -0.1)
+                & (df["mm_lower_wick_ratio"] >= 0.25)
+                & (df["mm_mfi_14"] <= 48.0)
+                & (df["real_taker_buy_ratio"] >= 0.54)
+                & (df["mm_ret_5m"] > 0.0)
+            )
+            return c901, c902, c903, c904
+
+        c901 = (
+            pre
+            & self.tag_toggles.get("901", True)
+            & sweep_low
+            & (df["mm_dist_ema200_1h"] >= 0.005)
+            & (df["mm_ema50_slope_1h"] >= 0.001)
+            & (df["mm_bb_z_20"] <= -1.8)
+            & (df["mm_mfi_14"] <= 32.0)
+            & (df["mm_lower_wick_ratio"] >= 0.38)
+            & (df["mm_rvol"] >= 1.5)
+            & (df["real_taker_buy_ratio"] >= 0.55)
+            & (df["mm_ret_5m"] > 0.0)
+        )
+
+        # 902_TF_ABS_L: Strict uptrend exhaustion rebound (loosened bottlenecks)
+        c902 = (
+            pre
+            & self.tag_toggles.get("902", True)
+            & (df["mm_dist_ema200_1h"] >= 0.012)
+            & (df["mm_ema50_slope_1h"] >= 0.002)
+            & (df["mm_rsi_1h"] >= 50.0)
+            & (df["mm_vwap_z_24h"] <= -(vwap_z_th + 0.15))
+            & (df["mm_bb_z_20"] <= -1.6)
+            & (df["mm_rsi_15m"] <= 36.0)
+            & (df["mm_mfi_14"] <= 35.0)
+            & (df["mm_lower_wick_ratio"] >= 0.30)
+            & (df["mm_rvol"] >= 1.3)
+            & (df["real_taker_buy_ratio"] >= 0.52)
+            & (df["mm_ret_5m"] > 0.0)
+        )
+
+        # 903_TF_FLS_L: Deep pullback in strong 1h uptrend (removed contradictory 1h CVD)
+        c903 = (
+            pre
+            & self.tag_toggles.get("903", True)
+            & (df["mm_ema50_slope_1h"] >= 0.003)
+            & (df["mm_dist_ema200_1h"] >= 0.012)
+            & (df["mm_rsi_1h"] >= 52.0)
+            & (df["mm_rsi_1h"] <= 70.0)
+            & (df["mm_rsi_15m"] <= 42.0)
+            & (df["mm_mfi_14"] <= 40.0)
+            & (df["mm_vwap_z_4h"] <= -0.9)
+            & (df["mm_vwap_z_24h"] <= -0.6)
+            & (df["mm_lower_wick_ratio"] >= 0.28)
+            & (df["mm_rvol"] >= 1.3)
+            & (df["real_taker_buy_ratio"] >= 0.53)
+            & (df["mm_ret_5m"] > 0.0)
+        )
+
+        # 904_TF_NYO_L: Cash-session reversal bounce in strong uptrend (removed contradictory 1h CVD)
         c904 = (
             pre
             & self.tag_toggles.get("904", True)
             & in_cash_open
-            & (df["mm_ema50_slope_1h"] >= 0.0030)
-            & (df["mm_dist_ema200_1h"] >= 0.005)
-            & (df["mm_vwap_z_4h"] >= -0.8)
-            & (df["mm_vwap_z_4h"] <= -0.1)
-            & (df["real_cvd_12_norm"] >= 0.04)
-            & (df["real_taker_buy_ratio"] >= 0.56)
-            & (df["oi_chg_1h"] >= 0.010)
+            & (df["mm_ema50_slope_1h"] >= 0.003)
+            & (df["mm_dist_ema200_1h"] >= 0.015)
+            & (df["mm_rsi_1h"] >= 52.0)
+            & (df["mm_vwap_z_4h"] <= -0.8)
+            & (df["mm_bb_z_20"] <= -1.2)
+            & (df["mm_lower_wick_ratio"] >= 0.30)
+            & (df["mm_rvol"] >= 1.3)
+            & (df["real_taker_buy_ratio"] >= 0.54)
             & (df["mm_ret_5m"] > 0.0)
         )
 
@@ -538,6 +602,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_quote_vol_1h"] >= params["min_qvol_1h"])
             & (df["mm_atr_pct"] >= params["min_atr_pct"])
             & (df["mm_atr_pct"] <= max_atr)
+            & (df["mm_atr_regime"] <= 2.2)
             & (df["mm_rsi_1h"] <= 75.0)
             & (df["mm_dist_ema200_1h"] <= 0.025)
         )
@@ -546,6 +611,63 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
 
         # 951_TF_SFP_S: Bull-trap sweep above 12h swing high + red rejection + 15m RSI & 1h slope guard
         sweep_high = (df["high"] > df["mm_prev_sw_high_12h"]) & (df["close"] < df["mm_prev_sw_high_12h"])
+        crowd_fund = (df["funding_rate_z"] >= 2.0) & (df["funding_rate"] >= 0.00015)
+
+        if self.use_ai_gatekeeper:
+            c951 = (
+                pre
+                & self.tag_toggles.get("951", True)
+                & sweep_high
+                & (df["mm_rsi_15m"] >= 58.0)
+                & (df["mm_ema50_slope_1h"] <= 0.002)
+                & (df["mm_upper_wick_ratio"] >= 0.35)
+                & (df["mm_rvol"] >= 1.5)
+                & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.25))
+                & (df["real_taker_buy_ratio"] <= 0.46)
+                & (df["mm_ret_5m"] < 0.0)
+            )
+            c952 = (
+                pre
+                & self.tag_toggles.get("952", True)
+                & (df["mm_dist_ema200_1h"] <= 0.020)
+                & (df["mm_ema50_slope_1h"] <= 0.002)
+                & (df["mm_rsi_1h"] <= 72.0)
+                & (df["mm_bb_z_20"] >= 1.5)
+                & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.40))
+                & (df["mm_mfi_14"] >= 64.0)
+                & (df["mm_rsi_15m"] >= 60.0)
+                & (df["mm_upper_wick_ratio"] >= 0.28)
+                & (df["mm_rvol"] >= 1.3)
+                & (df["real_taker_buy_ratio"] <= 0.47)
+                & (df["mm_ret_5m"] < 0.0)
+            )
+            c953 = (
+                pre
+                & self.tag_toggles.get("953", True)
+                & (df["mm_ret_4h"] >= 0.020)
+                & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.70))
+                & (df["mm_close_pos_24h"] >= 0.80)
+                & (df["mm_rsi_15m"] >= 62.0)
+                & (df["mm_upper_wick_ratio"] >= 0.30)
+                & (df["real_taker_buy_ratio"] <= 0.46)
+                & (df["mm_ret_5m"] < 0.0)
+            )
+            c954 = (
+                pre
+                & self.tag_toggles.get("954", True)
+                & (df["tf_is_off_hours"] == 1)
+                & (df["mm_dist_ema200_1h"] <= 0.020)
+                & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.55))
+                & (df["mm_dist_vwap_24h"] >= 0.012)
+                & (df["mm_rsi_15m"] >= 58.0)
+                & (df["mm_upper_wick_ratio"] >= 0.25)
+                & (df["mm_ema50_slope_1h"] <= 0.002)
+                & (df["real_cvd_12_norm"] < -0.012)
+                & (df["real_taker_buy_ratio"] <= 0.47)
+                & (df["mm_ret_5m"] < 0.0)
+            )
+            return c951, c952, c953, c954
+
         c951 = (
             pre
             & self.tag_toggles.get("951", True)
@@ -559,31 +681,36 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] < 0.0)
         )
 
-        # 952_TF_DST_S: Institutional distribution + red reversal + bearish CVD divergence
+        # 952_TF_DST_S: Overbought Bollinger + MFI exhaustion fade
         c952 = (
             pre
             & self.tag_toggles.get("952", True)
-            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.95))
-            & (df["mm_vwap_z_24h"] <= 4.8)
-            & (df["mm_rsi_15m"] >= 68.0)
-            & (df["mm_ema50_slope_1h"] <= 0.003)
-            & (df["mm_rvol"] >= 1.8)
+            & (df["mm_dist_ema200_1h"] <= 0.015)
+            & (df["mm_ema50_slope_1h"] <= 0.001)
+            & (df["mm_rsi_1h"] <= 70.0)
+            & (df["mm_bb_z_20"] >= 1.8)
+            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.65))
+            & (df["mm_mfi_14"] >= 68.0)
+            & (df["mm_rsi_15m"] >= 64.0)
             & (df["mm_upper_wick_ratio"] >= 0.35)
-            & (df["mm_absorption"] >= 3.0)
-            & (df["real_cvd_div_short"] > 0.020)
-            & (df["real_taker_buy_ratio"] <= 0.46)
+            & (df["mm_rvol"] >= 1.5)
+            & (df["real_taker_buy_ratio"] <= 0.45)
             & (df["mm_ret_5m"] < 0.0)
         )
 
-        # 953_TF_SQZ_S: Extreme over-crowded funding / short-squeeze exhaustion + red turn
-        crowd_fund = (df["funding_rate_z"] >= 1.8) & (df["funding_rate"] >= 0.00020)
+        # 953_TF_SQZ_S: Downtrend dead-cat bounce fade into resistance
         c953 = (
             pre
             & self.tag_toggles.get("953", True)
-            & crowd_fund
-            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.80))
-            & (df["mm_rsi_15m"] >= 68.0)
-            & (df["mm_upper_wick_ratio"] >= 0.30)
+            & (df["mm_ema50_slope_1h"] <= -0.001)
+            & (df["mm_dist_ema200_1h"] <= 0.005)
+            & (df["mm_rsi_1h"] <= 55.0)
+            & (df["mm_vwap_z_4h"] >= 1.4)
+            & (df["mm_bb_z_20"] >= 1.6)
+            & (df["mm_rsi_15m"] >= 62.0)
+            & (df["mm_upper_wick_ratio"] >= 0.38)
+            & (df["mm_rvol"] >= 1.5)
+            & (df["real_cvd_12_norm"] < -0.015)
             & (df["real_taker_buy_ratio"] <= 0.44)
             & (df["mm_ret_5m"] < 0.0)
         )
@@ -593,11 +720,12 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             pre
             & self.tag_toggles.get("954", True)
             & (df["tf_is_off_hours"] == 1)
-            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 1.15))
+            & (df["mm_dist_ema200_1h"] <= 0.015)
+            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.85))
             & (df["mm_dist_vwap_24h"] >= 0.015)
-            & (df["mm_rsi_15m"] >= 65.0)
+            & (df["mm_rsi_15m"] >= 62.0)
             & (df["mm_upper_wick_ratio"] >= 0.30)
-            & (df["mm_ema50_slope_1h"] <= 0.002)
+            & (df["mm_ema50_slope_1h"] <= 0.001)
             & (df["real_cvd_12_norm"] < -0.020)
             & (df["real_taker_buy_ratio"] <= 0.46)
             & (df["mm_ret_5m"] < 0.0)
@@ -646,10 +774,11 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                 req_th = np.array([th_map.get(int(s), 0.65) for s in setup_arr], dtype=np.float32)
                 l_cand = l_cand[probs >= req_th]
 
+            cooldown_bars = 2 if ("_tf_bph" in df.columns and int(df["_tf_bph"].iloc[0]) == 4) else 6
             last_l_pos = -1000
             for idx in l_cand:
                 pos = int(df.index.get_loc(idx))
-                if pos - last_l_pos < 6:  # 30m per-pair cooldown
+                if pos - last_l_pos < cooldown_bars:  # 30m per-pair cooldown
                     continue
                 last_l_pos = pos
                 if c901.at[idx]:
@@ -680,10 +809,11 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                 req_th = np.array([th_map.get(int(s), 0.65) for s in setup_arr], dtype=np.float32)
                 s_cand = s_cand[probs >= req_th]
 
+            cooldown_bars = 2 if ("_tf_bph" in df.columns and int(df["_tf_bph"].iloc[0]) == 4) else 6
             last_s_pos = -1000
             for idx in s_cand:
                 pos = int(df.index.get_loc(idx))
-                if pos - last_s_pos < 6:  # 30m per-pair cooldown
+                if pos - last_s_pos < cooldown_bars:  # 30m per-pair cooldown
                     continue
                 last_s_pos = pos
                 if c951.at[idx]:
@@ -722,16 +852,27 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             best_rate = float(trade.max_rate) if trade.max_rate is not None else open_rate
             mfe_roe = (best_rate - open_rate) / open_rate * leverage
 
-        # Tiered MFE profit-lock calibrated for TradFi mean-reversion at 6.0x leverage
+        is_5m = str(timeframe) == "5m"
+        hard_sl = -0.085 if is_5m else -0.13
+        ts_hours = 6.0 if is_5m else 8.0
+        ts_roe = -0.028 if is_5m else -0.035
+
+        # Hard SL checked before MFE lock
+        if current_profit <= hard_sl:
+            return f"exit_tf_hard_sl ( {orig_tag})"
+
+        # Tiered MFE profit-lock + MFE Protect (only locks real net profit >= +2.5% ROE)
         if mfe_roe >= 0.24 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.16:
             return f"exit_tf_trail_t3 ( {orig_tag})"
         if mfe_roe >= 0.14 and current_profit <= 0.105 and current_profit >= 0.085:
             return f"exit_tf_trail_t2 ( {orig_tag})"
         if mfe_roe >= 0.090 and current_profit <= 0.068 and current_profit >= 0.052:
             return f"exit_tf_trail_t1 ( {orig_tag})"
+        if mfe_roe >= 0.075 and current_profit <= 0.025 and current_profit >= 0.015:
+            return f"exit_tf_mfe_protect ( {orig_tag})"
 
-        # VWAP 4h mean-reversion take-profit once ROE >= 5.5% (or >= 3.5% after 4h)
-        if (current_profit >= 0.055 or (current_profit >= 0.035 and dur_hours >= 4.0)) and dp is not None:
+        # VWAP 4h mean-reversion take-profit once ROE >= 6.0% (or >= 4.0% after 4h)
+        if (current_profit >= 0.060 or (current_profit >= 0.040 and dur_hours >= 4.0)) and dp is not None:
             df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
             if len(df_pair) > 0:
                 rows = df_pair.loc[df_pair["date"] <= current_time]
@@ -743,10 +884,9 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                         if trade.is_short and current_rate <= float(vw):
                             return f"exit_tf_vwap_reversion ( {orig_tag})"
 
-        # Hard SL (-15% ROE on 15m avoids noise stop-outs on SFP) & 8h timestop
-        if current_profit <= -0.15:
+        if current_profit <= hard_sl:
             return f"exit_tf_hard_sl ( {orig_tag})"
-        if dur_hours >= 8.0 and current_profit <= -0.04:
+        if dur_hours >= ts_hours and current_profit <= ts_roe:
             return f"exit_tf_timestop_8h ( {orig_tag})"
         if dur_hours >= 24.0:
             return f"exit_tf_max_24h ( {orig_tag})"

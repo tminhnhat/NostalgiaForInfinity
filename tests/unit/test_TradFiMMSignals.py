@@ -71,7 +71,10 @@ def test_tradfi_sfp_long_and_short_triggers():
     df_l.at[idx, "mm_atr_pct"] = 0.0020
     df_l.at[idx, "mm_quote_vol_1h"] = 500_000.0
     df_l.at[idx, "mm_rsi_15m"] = 28.0
-    df_l.at[idx, "mm_ema50_slope_1h"] = 0.0
+    df_l.at[idx, "mm_bb_z_20"] = -2.0
+    df_l.at[idx, "mm_mfi_14"] = 30.0
+    df_l.at[idx, "mm_ema50_slope_1h"] = 0.002
+    df_l.at[idx, "mm_dist_ema200_1h"] = 0.01
     df_l.at[idx, "mm_ret_5m"] = 0.001
     out_l = sig.populate_entry_trend(df_l, {"pair": "XAU/USDT:USDT"}, is_live_mode=False)
     assert out_l.at[idx, "enter_long"] == 1
