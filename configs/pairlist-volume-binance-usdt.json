@@ -4,7 +4,7 @@
       "method": "VolumePairList",
       "number_assets": 200,
       "sort_key": "quoteVolume",
-      "min_value": 12000000,
+      "min_value": 8000000,
       "refresh_period": 1800
     },
     { "method": "DelistFilter" },
@@ -42,7 +42,7 @@
       "method": "VolumePairList",
       "number_assets": 150,
       "sort_key": "quoteVolume",
-      "min_value": 12000000
+      "min_value": 8000000
     },
     // { "method": "ShuffleFilter" }
   ]
