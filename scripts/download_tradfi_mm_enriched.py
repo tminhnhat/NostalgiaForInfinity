@@ -1,0 +1,209 @@
+# -*- coding: utf-8 -*-
+"""
+Download 365d Binance Vision 5m Klines (count, quote_volume, taker_buy_quote_volume),
+Funding Rate, and 5m Metrics (OI, Top Trader L/S, Retail L/S, Taker L/S) for all
+TradFi pairs with local futures OHLCV data, saving to:
+    user_data/data/binance/mm_enriched/{SYMBOL}.parquet
+"""
+from __future__ import annotations
+
+import glob
+import io
+import threading
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+
+from NostalgiaForInfinityX8_TradFiMMSignals import ALL_TRADIFI_BASES
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = ROOT / "user_data" / "data" / "binance" / "mm_enriched"
+FUTURES_DIR = ROOT / "user_data" / "data" / "binance" / "futures"
+
+VISION_BASE = "https://data.binance.vision/data/futures/um"
+KLINE_COLS = [
+    "open_time", "open", "high", "low", "close", "volume",
+    "close_time", "quote_volume", "count", "taker_buy_volume", "taker_buy_quote_volume", "ignore",
+]
+
+_TLS = threading.local()
+
+
+def get_session() -> requests.Session:
+    s = getattr(_TLS, "session", None)
+    if s is None:
+        s = requests.Session()
+        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=6, max_retries=1)
+        s.mount("https://", adapter)
+        s.headers.update({"User-Agent": "FreqtradeTradFiMMEnricher/1.0"})
+        _TLS.session = s
+    return s
+
+
+def download_zip_csv(url: str, cols: Optional[List[str]] = None) -> Optional[pd.DataFrame]:
+    try:
+        r = get_session().get(url, timeout=(5, 12))
+        if r.status_code != 200:
+            return None
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            raw = zf.read(zf.namelist()[0])
+        first_line = raw[:120].decode("utf-8", errors="ignore").splitlines()[0]
+        if any(ch.isalpha() for ch in first_line):
+            return pd.read_csv(io.BytesIO(raw))
+        return pd.read_csv(io.BytesIO(raw), header=None, names=cols)
+    except Exception:
+        return None
+
+
+def get_months_and_recent_days(days_back: int = 365) -> tuple:
+    now = datetime.now(timezone.utc).date()
+    start = now - timedelta(days=days_back)
+    all_days: List[str] = []
+    cur = start
+    while cur <= now:
+        all_days.append(cur.strftime("%Y-%m-%d"))
+        cur += timedelta(days=1)
+
+    cur_ym = now.strftime("%Y-%m")
+    prev_ym = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    months = sorted({d[:7] for d in all_days if d[:7] < prev_ym})
+    recent_days = [d for d in all_days if d[:7] >= prev_ym]
+    return months, recent_days, all_days
+
+
+def process_symbol(sym: str, months: List[str], recent_days: List[str], all_days: List[str]) -> str:
+    out_fp = OUT_DIR / f"{sym}.parquet"
+    if out_fp.exists() and out_fp.stat().st_size > 50_000:
+        return f"SKIP {sym}"
+
+    k_urls = [f"{VISION_BASE}/monthly/klines/{sym}/5m/{sym}-5m-{ym}.zip" for ym in months]
+    k_urls += [f"{VISION_BASE}/daily/klines/{sym}/5m/{sym}-5m-{d}.zip" for d in recent_days]
+
+    f_urls = [f"{VISION_BASE}/monthly/fundingRate/{sym}/{sym}-fundingRate-{ym}.zip" for ym in months]
+    f_urls += [f"{VISION_BASE}/daily/fundingRate/{sym}/{sym}-fundingRate-{d}.zip" for d in recent_days]
+
+    m_urls = [f"{VISION_BASE}/daily/metrics/{sym}/{sym}-metrics-{d}.zip" for d in all_days]
+
+    k_dfs, f_dfs, m_dfs = [], [], []
+    with ThreadPoolExecutor(max_workers=24) as ex:
+        k_futs = [ex.submit(download_zip_csv, u, KLINE_COLS) for u in k_urls]
+        f_futs = [ex.submit(download_zip_csv, u, ["calc_time", "funding_interval_hours", "last_funding_rate"]) for u in f_urls]
+        m_futs = [ex.submit(download_zip_csv, u, None) for u in m_urls]
+
+        for fut in as_completed(k_futs):
+            df = fut.result()
+            if df is not None and len(df) > 0:
+                k_dfs.append(df[["open_time", "quote_volume", "count", "taker_buy_quote_volume"]])
+        for fut in as_completed(f_futs):
+            df = fut.result()
+            if df is not None and len(df) > 0:
+                f_dfs.append(df[["calc_time", "funding_interval_hours", "last_funding_rate"]])
+        for fut in as_completed(m_futs):
+            df = fut.result()
+            if df is not None and len(df) > 0 and "create_time" in df.columns:
+                m_dfs.append(df)
+
+    if not k_dfs:
+        return f"EMPTY_K {sym}"
+
+    kdf = pd.concat(k_dfs, ignore_index=True)
+    for c in ["open_time", "quote_volume", "count", "taker_buy_quote_volume"]:
+        kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
+    kdf = kdf.dropna(subset=["open_time"]).drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+    kdf["date"] = pd.to_datetime(kdf["open_time"], unit="ms", utc=True).astype("datetime64[ns, UTC]")
+    kdf["qvol_1h"] = kdf["quote_volume"].rolling(12, min_periods=1).sum().clip(lower=1.0)
+
+    if f_dfs:
+        fdf = pd.concat(f_dfs, ignore_index=True)
+        for c in ["calc_time", "funding_interval_hours", "last_funding_rate"]:
+            fdf[c] = pd.to_numeric(fdf[c], errors="coerce")
+        fdf = fdf.dropna(subset=["calc_time", "last_funding_rate"]).drop_duplicates(subset=["calc_time"]).sort_values("calc_time").reset_index(drop=True)
+        fdf["date"] = pd.to_datetime(fdf["calc_time"], unit="ms", utc=True).astype("datetime64[ns, UTC]")
+        fdf["funding_rate"] = fdf["last_funding_rate"]
+        fdf["funding_rate_z"] = (
+            (fdf["funding_rate"] - fdf["funding_rate"].rolling(30, min_periods=5).mean())
+            / fdf["funding_rate"].rolling(30, min_periods=5).std().clip(lower=1e-6)
+        ).fillna(0.0)
+        fdf["funding_interval_h"] = fdf["funding_interval_hours"].fillna(8.0)
+        kdf = pd.merge_asof(
+            kdf,
+            fdf[["date", "funding_rate", "funding_rate_z", "funding_interval_h"]],
+            on="date",
+            direction="backward",
+        )
+    else:
+        kdf["funding_rate"] = 0.0
+        kdf["funding_rate_z"] = 0.0
+        kdf["funding_interval_h"] = 8.0
+
+    metrics_cols = [
+        "log_oi_usdt", "oi_chg_15m", "oi_chg_1h", "oi_chg_4h", "oi_to_vol_ratio",
+        "top_pos_ls", "top_acc_ls", "retail_ls", "whale_vs_retail_div", "top_pos_ls_chg_1h", "metrics_taker_ls",
+    ]
+    if m_dfs:
+        mdf = pd.concat(m_dfs, ignore_index=True)
+        mdf["date"] = pd.to_datetime(mdf["create_time"], utc=True, errors="coerce").astype("datetime64[ns, UTC]")
+        raw_cols = [
+            "sum_open_interest_value", "count_toptrader_long_short_ratio",
+            "sum_toptrader_long_short_ratio", "count_long_short_ratio", "sum_taker_long_short_vol_ratio",
+        ]
+        for c in raw_cols:
+            mdf[c] = pd.to_numeric(mdf[c], errors="coerce") if c in mdf.columns else np.nan
+        mdf = mdf.dropna(subset=["date"]).drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+        oi = mdf["sum_open_interest_value"].clip(lower=1.0)
+        mdf["log_oi_usdt"] = np.log1p(oi)
+        mdf["oi_chg_15m"] = oi.pct_change(3)
+        mdf["oi_chg_1h"] = oi.pct_change(12)
+        mdf["oi_chg_4h"] = oi.pct_change(48)
+        mdf["top_pos_ls"] = mdf["sum_toptrader_long_short_ratio"]
+        mdf["top_acc_ls"] = mdf["count_toptrader_long_short_ratio"]
+        mdf["retail_ls"] = mdf["count_long_short_ratio"]
+        mdf["whale_vs_retail_div"] = mdf["top_pos_ls"] - mdf["retail_ls"]
+        mdf["top_pos_ls_chg_1h"] = mdf["top_pos_ls"] - mdf["top_pos_ls"].shift(12)
+        mdf["metrics_taker_ls"] = mdf["sum_taker_long_short_vol_ratio"]
+        keep_m = [
+            "date", "sum_open_interest_value", "log_oi_usdt", "oi_chg_15m", "oi_chg_1h", "oi_chg_4h",
+            "top_pos_ls", "top_acc_ls", "retail_ls", "whale_vs_retail_div", "top_pos_ls_chg_1h", "metrics_taker_ls",
+        ]
+        kdf = pd.merge_asof(kdf, mdf[keep_m], on="date", direction="backward", tolerance=pd.Timedelta("15min"))
+        kdf["oi_to_vol_ratio"] = kdf["sum_open_interest_value"] / kdf["qvol_1h"]
+    else:
+        for c in metrics_cols:
+            kdf[c] = np.nan
+
+    out_cols = [
+        "date", "quote_volume", "count", "taker_buy_quote_volume",
+        "funding_rate", "funding_rate_z", "funding_interval_h",
+    ] + metrics_cols
+    out_df = kdf[out_cols].copy()
+    for c in out_cols:
+        if c != "date":
+            out_df[c] = out_df[c].astype(np.float32)
+
+    out_df.to_parquet(out_fp, index=False, compression="snappy")
+    return f"OK {sym} ({len(out_df)} rows, m_days={len(m_dfs)})"
+
+
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    files = sorted(glob.glob(str(FUTURES_DIR / "*-5m-futures.feather")))
+    syms = sorted({f"{Path(f).name.split('_USDT_USDT')[0]}USDT" for f in files if Path(f).name.split("_USDT_USDT")[0] in ALL_TRADIFI_BASES})
+    months, recent_days, all_days = get_months_and_recent_days(365)
+    print(f"Downloading 365d mm_enriched for {len(syms)} TradFi symbols...", flush=True)
+    t0 = time.time()
+    for done, sym in enumerate(syms, 1):
+        res = process_symbol(sym, months, recent_days, all_days)
+        print(f"[{done}/{len(syms)}] {res} ({time.time()-t0:.1f}s)", flush=True)
+    print(f"Finished all {len(syms)} TradFi symbols in {time.time()-t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
