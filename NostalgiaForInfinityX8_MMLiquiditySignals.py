@@ -66,11 +66,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "803": True,
             # Smart Money v4 tags (independent AI Gatekeeper v4)
             "811": True,
-            "812": True,
+            "812": False,  # Disabled: -27.93 USDT (57.1% WR) on 365d fixed-stake 73p
             "813": True,
             "814": True,
             # v13.7 Core short tags (AI v2 - untouched)
-            "851": True,
+            "851": False,  # Disabled: -16.50 USDT (83.7% WR, negative skew) on 365d fixed-stake 73p
             "852": True,
             "853": True,
             # Smart Money Short v4 tags (independent AI Gatekeeper v4)

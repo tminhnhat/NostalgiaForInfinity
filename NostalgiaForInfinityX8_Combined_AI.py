@@ -63,6 +63,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     tag_toggles: dict = {
         "120": False,  # 0% WR trong 240d baseline (RENDER -25.96 USDT)
         "4": False,    # 50% WR, kỳ vọng âm nặng (-178.08 USDT trong 240d baseline)
+        "542": False,  # 40% WR (-32.62 USDT) trên 200p & 33.3% WR (-13.83 USDT) trên 73p
     }
 
     # Toggles cho từng điều kiện Short custom (tương tự short_entry_signal_params của Nostalgia gốc)
