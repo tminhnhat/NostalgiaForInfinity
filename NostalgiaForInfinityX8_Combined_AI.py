@@ -63,7 +63,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     tag_toggles: dict = {
         "120": False,  # 0% WR trong 240d baseline (RENDER -25.96 USDT)
         "4": False,    # 50% WR, kỳ vọng âm nặng (-178.08 USDT trong 240d baseline)
-        "542": False,  # Disabled: -6.27 USDT even after -15% SL & AI>=0.65 (-13.83 baseline)
+        "542": False,  # Disabled: -6.27 USDT even with order-flow gate & -15% SL
     }
 
     # Toggles cho từng điều kiện Short custom (tương tự short_entry_signal_params của Nostalgia gốc)
@@ -1121,6 +1121,24 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if getattr(self, "enable_mm_liquidity_signals", False) and self.mm_liquidity is not None:
             is_live = not self.is_backtest_mode() if hasattr(self, "is_backtest_mode") else False
             df = self.mm_liquidity.populate_entry_trend(df, metadata, is_live_mode=is_live)
+
+        # 5.5. Structural Order-Flow & Rejection Gate for Tag 542 (replaces blind RSI/StochRSI short)
+        if "enter_short" in df.columns and "enter_tag" in df.columns and "mm_vwap_z_24h" in df.columns:
+            s_mask = (df["enter_short"] == 1).to_numpy()
+            if np.any(s_mask):
+                tags_s = df["enter_tag"].fillna("").astype(str).to_numpy()
+                is_542_row = s_mask & np.array(["542" in t.split() for t in tags_s], dtype=bool)
+                if np.any(is_542_row):
+                    ok_542 = (
+                        (df["mm_vwap_z_24h"].fillna(0.0) >= 1.5)
+                        & (df["mm_upper_wick_ratio"].fillna(0.0) >= 0.30)
+                        & (df["real_taker_buy_ratio"].fillna(1.0) <= 0.50)
+                        & (df["btc_ret_1h"].fillna(1.0) <= 0.008)
+                    ).to_numpy()
+                    veto_542 = is_542_row & (~ok_542)
+                    if np.any(veto_542):
+                        df.loc[veto_542, "enter_short"] = 0
+                        df.loc[veto_542, "enter_tag"] = ""
 
         df = self._apply_tag_toggles(df)
 

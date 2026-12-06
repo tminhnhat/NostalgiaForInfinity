@@ -66,11 +66,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "803": True,
             # Smart Money v4 tags (independent AI Gatekeeper v4)
             "811": True,
-            "812": False,  # Disabled: -23.04 USDT even after calibrated exit/SL (-27.93 baseline)
+            "812": False,  # Disabled: -30.98 USDT even with redesigned entry logic (57.1% WR)
             "813": True,
             "814": True,
             # v13.7 Core short tags (AI v2 - untouched)
-            "851": False,  # Disabled: -2.64 USDT even after -18% SL & taker filter (-16.50 baseline)
+            "851": False,  # Disabled: only 1 trade (+0.85 USDT) after overlap with 852
             "852": True,
             "853": True,
             # Smart Money Short v4 tags (independent AI Gatekeeper v4)
@@ -388,14 +388,15 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             sm_l_pre
             & toggles.get("812", True)
             & (sqz_fund_ok | sqz_proxy_ok)
-            & (df["real_taker_buy_ratio"] >= 0.53)
-            & (df["mm_rvol"] >= 1.3)
+            & (df["real_taker_buy_ratio"] >= 0.54)
+            & (df["mm_rvol"] >= 1.5)
             & (df["mm_atr_pct"] >= 0.004)
-            & (df["mm_vwap_z_24h"] <= -1.1)
+            & (df["mm_vwap_z_24h"] <= -1.5)
+            & (df["mm_vwap_z_4h"] <= -0.8)
             & (df["mm_rsi_15m"] <= 44.0)
-            & (df["btc_ret_1h"] >= -0.008)
-            & (df["mm_vwap_z_4h"] >= -1.0)
-            & (df["mm_vwap_z_4h"] <= 1.2)
+            & (df["mm_absorption"] >= 2.0)
+            & (df["mm_lower_wick_ratio"] >= 0.25)
+            & (df["btc_ret_1h"] >= -0.006)
         )
         whale_ok_l = (df["whale_trade_size_ratio"] >= 1.13) | ((~has_whale) & (df["mm_absorption"] >= 1.7))
         c813 = (
@@ -699,8 +700,19 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rsi_15m"] > 65.0)
                 & (df["mm_rvol"] >= 2.2)
             )
-            # 851_MM_AI (optimized: require seller taker dominance to avoid buyer-driven squeezes)
-            c851 = s_pre & self.tag_toggles.get("851", True) & (df["mm_dist_swing_high_24h"] <= 0.015) & (df["mm_upper_wick_ratio"] >= 0.45) & (df["mm_rvol"] >= 2.8) & (df["mm_dist_ema200_1h"] < 0.02) & (df["real_taker_buy_ratio"] <= 0.52)
+            # 851_MM_AI (redesigned: sweep + absorption + bearish CVD divergence + taker exhaustion)
+            c851 = (
+                s_pre
+                & self.tag_toggles.get("851", True)
+                & (df["mm_dist_swing_high_24h"] <= 0.015)
+                & (df["mm_upper_wick_ratio"] >= 0.45)
+                & (df["mm_rvol"] >= 2.8)
+                & (df["mm_dist_ema200_1h"] < 0.012)
+                & (df["mm_rsi_1h"] <= 68.0)
+                & (df["mm_absorption"] >= 2.0)
+                & (df["real_cvd_div_short"] > 0.02)
+                & (df["real_taker_buy_ratio"] <= 0.50)
+            )
             c852 = (
                 s_pre
                 & self.tag_toggles.get("852", True)
