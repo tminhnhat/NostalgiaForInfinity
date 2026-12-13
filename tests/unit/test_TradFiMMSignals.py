@@ -42,6 +42,7 @@ def test_tradfi_classification_and_clusters():
     assert classify_tradfi_asset("NVDA/USDT:USDT") == "US_EQUITY"
     assert classify_tradfi_asset("SAMSUNG/USDT:USDT") == "ASIA_EQUITY"
     assert classify_tradfi_asset("SOXL/USDT:USDT") == "LEVERAGED_ETF"
+    assert classify_tradfi_asset("INTW/USDT:USDT") == "LEVERAGED_ETF"
     assert classify_tradfi_asset("USDBRL/USDT:USDT") == "FX"
     assert classify_tradfi_asset("OPENAI/USDT:USDT") == "PREMARKET"
 
@@ -126,3 +127,122 @@ def test_leveraged_etf_toggle_and_exit_engine():
 
     sl_reason = sig.check_tradfi_exit("XAU/USDT:USDT", trade, now, 97.0, -0.16, dp=None)
     assert sl_reason is not None and "exit_tf_hard_sl" in sl_reason
+
+
+def test_tradfi_weekend_and_trading_hours_guards():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
+
+    # Weekend candle (Saturday 2026-12-12 01:45 UTC) must be blocked for entries
+    df_wk = _make_ohlcv(360, base_price=45.0, start="2026-12-10 20:00:00+00:00")
+    df_wk = sig.populate_indicators(df_wk, {"pair": "CRCL/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_wk.index[-1]
+    assert int(df_wk.at[idx, "tf_is_weekday"]) == 0
+    df_wk.at[idx, "mm_rvol"] = 2.5
+    df_wk.at[idx, "mm_quote_vol_1h"] = 1_000_000.0
+    out_wk = sig.populate_entry_trend(df_wk, {"pair": "CRCL/USDT:USDT"}, is_live_mode=False)
+    assert int(out_wk.at[idx, "enter_long"]) == 0
+    assert int(out_wk.at[idx, "enter_short"]) == 0
+
+    # Timestop 8h must NOT fire on weekend when market is closed, but MUST fire on active weekday
+    sat = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+    trade_wk = SimpleNamespace(
+        enter_tag="953_TF_SQZ_S",
+        leverage=6.0,
+        open_rate=45.0,
+        max_rate=45.4,
+        min_rate=44.95,
+        is_short=True,
+        open_date_utc=sat - timedelta(hours=9),
+    )
+    assert sig.check_tradfi_exit("CRCL/USDT:USDT", trade_wk, sat, 45.35, -0.046, dp=None) is None
+
+    mon = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    trade_wd = SimpleNamespace(
+        enter_tag="953_TF_SQZ_S",
+        leverage=6.0,
+        open_rate=45.0,
+        max_rate=45.4,
+        min_rate=44.95,
+        is_short=True,
+        open_date_utc=mon - timedelta(hours=9),
+    )
+    ts_reason = sig.check_tradfi_exit("CRCL/USDT:USDT", trade_wd, mon, 45.35, -0.046, dp=None)
+    assert ts_reason is not None and "exit_tf_timestop_8h" in ts_reason
+
+
+def test_tradfi_new_entry_tags():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
+
+    # 905_TF_PBK_L
+    df_905 = _make_ohlcv(360, base_price=150.0)
+    df_905 = sig.populate_indicators(df_905, {"pair": "AAPL/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_905.index[-1]
+    df_905.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_905.at[idx, "mm_atr_pct"] = 0.0025
+    df_905.at[idx, "mm_ema50_slope_1h"] = 0.004
+    df_905.at[idx, "mm_dist_ema200_1h"] = 0.020
+    df_905.at[idx, "mm_rsi_1h"] = 60.0
+    df_905.at[idx, "mm_vwap_z_4h"] = -0.6
+    df_905.at[idx, "mm_bb_z_20"] = -1.0
+    df_905.at[idx, "mm_rvol"] = 1.4
+    df_905.at[idx, "real_cvd_12_norm"] = 0.015
+    df_905.at[idx, "real_taker_buy_ratio"] = 0.58
+    df_905.at[idx, "mm_ret_5m"] = 0.001
+    out_905 = sig.populate_entry_trend(df_905, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_905.at[idx, "enter_long"] == 1
+    assert out_905.at[idx, "enter_tag"] == "905_TF_PBK_L"
+
+    # 906_TF_DIV_L
+    df_906 = _make_ohlcv(360, base_price=150.0)
+    df_906 = sig.populate_indicators(df_906, {"pair": "AAPL/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_906.index[-1]
+    df_906.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_906.at[idx, "mm_atr_pct"] = 0.0025
+    df_906.at[idx, "mm_dist_ema200_1h"] = 0.0
+    df_906.at[idx, "mm_dist_swing_low_24h"] = 0.005
+    df_906.at[idx, "real_cvd_div_long"] = 0.12
+    df_906.at[idx, "mm_rsi_15m"] = 36.0
+    df_906.at[idx, "mm_mfi_14"] = 36.0
+    df_906.at[idx, "mm_lower_wick_ratio"] = 0.30
+    df_906.at[idx, "real_taker_buy_ratio"] = 0.58
+    df_906.at[idx, "mm_ret_5m"] = 0.001
+    out_906 = sig.populate_entry_trend(df_906, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_906.at[idx, "enter_long"] == 1
+    assert out_906.at[idx, "enter_tag"] == "906_TF_DIV_L"
+
+    # 955_TF_PBK_S
+    df_955 = _make_ohlcv(360, base_price=150.0)
+    df_955 = sig.populate_indicators(df_955, {"pair": "NVDA/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_955.index[-1]
+    df_955.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_955.at[idx, "mm_atr_pct"] = 0.0025
+    df_955.at[idx, "mm_ema50_slope_1h"] = -0.004
+    df_955.at[idx, "mm_dist_ema200_1h"] = -0.020
+    df_955.at[idx, "mm_rsi_1h"] = 40.0
+    df_955.at[idx, "mm_vwap_z_4h"] = 0.6
+    df_955.at[idx, "mm_bb_z_20"] = 1.0
+    df_955.at[idx, "mm_rvol"] = 1.4
+    df_955.at[idx, "real_cvd_12_norm"] = -0.015
+    df_955.at[idx, "real_taker_buy_ratio"] = 0.42
+    df_955.at[idx, "mm_ret_5m"] = -0.001
+    out_955 = sig.populate_entry_trend(df_955, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
+    assert out_955.at[idx, "enter_short"] == 1
+    assert out_955.at[idx, "enter_tag"] == "955_TF_PBK_S"
+
+    # 956_TF_DIV_S
+    df_956 = _make_ohlcv(360, base_price=150.0)
+    df_956 = sig.populate_indicators(df_956, {"pair": "NVDA/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_956.index[-1]
+    df_956.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_956.at[idx, "mm_atr_pct"] = 0.0025
+    df_956.at[idx, "mm_dist_ema200_1h"] = 0.0
+    df_956.at[idx, "mm_dist_swing_high_24h"] = 0.005
+    df_956.at[idx, "real_cvd_div_short"] = 0.12
+    df_956.at[idx, "mm_rsi_15m"] = 64.0
+    df_956.at[idx, "mm_mfi_14"] = 64.0
+    df_956.at[idx, "mm_upper_wick_ratio"] = 0.30
+    df_956.at[idx, "real_taker_buy_ratio"] = 0.42
+    df_956.at[idx, "mm_ret_5m"] = -0.001
+    out_956 = sig.populate_entry_trend(df_956, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
+    assert out_956.at[idx, "enter_short"] == 1
+    assert out_956.at[idx, "enter_tag"] == "956_TF_DIV_S"

@@ -28,7 +28,7 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
 
     timeframe = "15m"
     can_short = True
-    startup_candle_count = 300
+    startup_candle_count = 960
 
     stoploss = -0.25
     minimal_roi = {"0": 10.0}
@@ -41,17 +41,25 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
     base_stake_ratio: float = 0.10
     high_wr_mode_tags = {"951_TF_SFP_S", "903_TF_FLS_L"}
     medium_wr_mode_tags = {"954_TF_GAP_S", "902_TF_ABS_L", "904_TF_NYO_L"}
-    standard_mode_tags = {"901_TF_SFP_L", "952_TF_DST_S", "953_TF_SQZ_S"}
+    standard_mode_tags = {
+        "901_TF_SFP_L", "952_TF_DST_S", "953_TF_SQZ_S",
+        "905_TF_PBK_L", "906_TF_DIV_L", "955_TF_PBK_S", "956_TF_DIV_S",
+    }
 
-    high_wr_mode_stake_multiplier: float = 2.00
+    high_wr_mode_stake_multiplier: float = 1.50
     medium_wr_mode_stake_multiplier: float = 1.35
     standard_mode_stake_multiplier: float = 0.85
-    max_single_trade_wallet_ratio: float = 0.25
+    max_single_trade_wallet_ratio: float = 0.15
 
     def __init__(self, config: dict) -> None:
         super().__init__(config)
         self.tradfi_signals = NostalgiaForInfinityX8_TradFiMMSignals(config)
-        self._peak_equity: float = float((config or {}).get("dry_run_wallet", 200.0) or 200.0)
+        # Dry-run/backtest start from the simulated wallet; live starts from 0 so the first real
+        # wallet reading becomes the peak (otherwise drawdown is measured against a fake 200 USDT).
+        if bool((config or {}).get("dry_run", True)):
+            self._peak_equity: float = float((config or {}).get("dry_run_wallet", 200.0) or 200.0)
+        else:
+            self._peak_equity = 0.0
         fixed_val = (config or {}).get("tradfi_fixed_stake_amount")
         self.fixed_stake_amount: Optional[float] = float(fixed_val) if fixed_val is not None else None
         self.tag_stake_overrides: dict = dict((config or {}).get("tradfi_tag_stake_multipliers") or {})

@@ -1,0 +1,37 @@
+---
+
+x-tradfi-settings:
+  &tradfi-settings
+  image: freqtradeorg/freqtrade:stable-ai
+  restart: unless-stopped
+  volumes:
+    - "./user_data:/freqtrade/user_data"
+    - "./user_data/data:/freqtrade/user_data/data"
+    - "./configs:/freqtrade/configs"
+    - "./NostalgiaForInfinityX8_TradFi_Standalone.py:/freqtrade/NostalgiaForInfinityX8_TradFi_Standalone.py"
+    - "./NostalgiaForInfinityX8_TradFiMMSignals.py:/freqtrade/NostalgiaForInfinityX8_TradFiMMSignals.py"
+    - "./BinanceMMDataProvider.py:/freqtrade/BinanceMMDataProvider.py"
+    - "./NostalgiaForInfinityX8_TradFi_Standalone.py:/freqtrade/user_data/strategies/NostalgiaForInfinityX8_TradFi_Standalone.py"
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:8890"]
+    interval: 1m30s
+    timeout: 10s
+    retries: 3
+    start_period: 40s
+    start_interval: 5s
+  env_file:
+    - path: .env.tradfi
+      required: true
+
+services:
+  freqtrade-tradfi:
+    <<: *tradfi-settings
+    container_name: tradfi_dryrun_binance_futures
+    ports:
+      - "8890:8890"
+    command: >
+      trade
+      --config configs/tradfi_dryrun_config.json
+      --db-url sqlite:////freqtrade/user_data/tradfi_dryrun_binance_futures-tradesv3.sqlite
+      --log-file user_data/logs/tradfi_dryrun-binance-NostalgiaForInfinityX8_TradFi_Standalone-futures.log
+      --strategy-path .
