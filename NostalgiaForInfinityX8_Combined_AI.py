@@ -63,6 +63,9 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     tag_toggles: dict = {
         "120": False,  # 0% WR trong 240d baseline (RENDER -25.96 USDT)
         "4": False,    # 50% WR, kỳ vọng âm nặng (-178.08 USDT trong 240d baseline)
+        "42": False,   # Disabled: -63.48 USDT in botlive (FF -55.10$, GUN -4.79$)
+        "46": False,   # Disabled: -23.35 USDT (-82.36%) in botlive (HUMA)
+        "145": False,  # Disabled: -112.56 USDT in botlive (WLD -43.27$, APT -29.20$, ALGO -47.66$)
         "542": False,  # Disabled: -6.27 USDT even with order-flow gate & -15% SL
         "605": False,  # Disabled: negative EV (-2.84 USDT in 365d botlive 200p baseline)
     }
@@ -73,8 +76,8 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     tier2_min_vol_24h: float = 12_000_000.0
     tier2_blocked_tokens: set = {"42", "605", "852_MM_AI", "862_MM_SQZ_S", "814_MM_FLS_L", "864_MM_CAS_S", "803_MM_AI"}
     tier3_sniper_long_tokens: set = {
-        "1", "2", "5", "6", "43", "44", "61", "62", "63", "64", "65",
-        "141", "142", "143", "144", "145", "161", "162", "163", "173", "802_MM_AI",
+        "1", "2", "5", "43", "61", "64", "65",
+        "141", "142", "143", "144", "161", "162", "163", "173", "802_MM_AI",
     }
     tier3_sniper_short_tokens: set = {
         "562", "861_MM_SFP_S", "863_MM_DST_S", "702", "703", "711", "712", "713", "725", "731", "747",
@@ -1324,11 +1327,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if trade.is_short:
             hard_sl_threshold = -0.15 if "542" in orig_tokens else -0.35
         elif orig_tokens & self.long_ai_losing_focus_tags:
-            hard_sl_threshold = -0.46
+            hard_sl_threshold = -0.38
         elif orig_tokens & self.long_ai_dip_risk_tags:
-            hard_sl_threshold = -0.65
+            hard_sl_threshold = -0.45
         else:
-            hard_sl_threshold = -0.88
+            hard_sl_threshold = -0.55
         if current_profit <= hard_sl_threshold:
             log.warning(
                 "Hard Pre-emptive Stoploss: %s (%s 5x) | profit=%.2f%% <= %.1f%% ROE. Cắt lỗ chủ động triệt tiêu 100%% rủi ro thanh lý sàn!",
@@ -1481,15 +1484,16 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 return f"exit_short_max_duration_72h ( {orig_tag})"
         else:
             if trade_dur_hours >= 120.0 and -0.02 <= current_profit <= 0.02:
-                open_count = len(Trade.get_open_trades()) if Trade else 0
-                if open_count >= 5:
-                    return f"exit_stagnant_capital_rotation ( {orig_tag})"
+                if getattr(trade, "nr_of_successful_exits", 0) == 0:
+                    open_count = len(Trade.get_open_trades()) if Trade else 0
+                    if open_count >= 5:
+                        return f"exit_stagnant_capital_rotation ( {orig_tag})"
             if trade_dur_hours >= 96.0:
                 try:
                     real_profit = float(trade.calc_profit_ratio(current_rate))
                 except Exception:
                     real_profit = current_profit
-                if real_profit >= 0.030:
+                if real_profit >= 0.030 and current_profit >= 0.020 and getattr(trade, "realized_profit", 0.0) >= 0.0:
                     return f"exit_long_time_tp_96h ( {orig_tag})"
             if trade_dur_hours >= 144.0:
                 return f"exit_long_max_duration_144h ( {orig_tag})"
@@ -1587,6 +1591,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if trade.is_short:
             return None
 
+        # Khóa DCA nếu lệnh đã từng thực hiện derisk / bán giảm vị thế (tránh vòng lặp derisk-DCA như KAS)
+        if getattr(trade, "nr_of_successful_exits", 0) > 0:
+            return None
+
         # ĐỐI VỚI LONG (v9.0 - LONG DCA CEILING & STRUCTURAL FREEZE):
         # 1. Structural Breakdown Freeze: Khi vị thế đang lỗ sâu (current_profit <= -0.15, tức -15% ROE / -3% spot 5x)
         #    và giá đã gãy thủng dưới EMA 200 1h hơn 3.0% VÀ BTC 1h RSI suy yếu (< 42.0):
@@ -1614,23 +1622,28 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             except Exception as _e_dca:
                 log.warning("Long DCA freeze eval error for %s: %s", trade.pair, _e_dca)
 
-        # 2. Long DCA Ceiling (Max 2.8x Initial Stake):
-        # Khống chế tổng vốn của vị thế không vượt quá 2.8 lần stake ban đầu.
+        # 2. Long DCA Ceiling (Cumulative Buy Stake Cap):
+        # Khống chế tổng vốn đã nạp (không tính giảm do derisk) không vượt quá dca_cap_mult * stake ban đầu.
         first_stake = None
+        total_bought_stake = 0.0
         if hasattr(trade, "orders") and trade.orders:
             for o in trade.orders:
                 o_side = getattr(o, "ft_order_side", "") or getattr(o, "side", "")
                 if o_side in ("buy", "long"):
-                    first_stake = getattr(o, "stake_amount", None) or getattr(o, "cost", None)
-                    if first_stake and first_stake > 0:
-                        break
+                    o_amt = getattr(o, "stake_amount", None) or getattr(o, "cost", None)
+                    if o_amt and o_amt > 0:
+                        if first_stake is None:
+                            first_stake = float(o_amt)
+                        if getattr(o, "status", "closed") == "closed":
+                            total_bought_stake += float(o_amt)
         if not first_stake or first_stake <= 0:
             entries = max(1, getattr(trade, "nr_of_successful_entries", 1))
             first_stake = trade.stake_amount / entries
+        effective_stake = max(float(trade.stake_amount), total_bought_stake)
 
         long_tag_tokens = set((getattr(trade, "enter_tag", "") or "").split())
-        risky_long_tags = {"3", "4", "45", "120"}
-        elite_long_tags = {"1", "2", "6", "42", "43", "44", "62", "64", "65", "141", "142"}
+        risky_long_tags = {"3", "4", "6", "42", "44", "45", "62", "63", "101", "120", "143", "145"}
+        elite_long_tags = {"1", "2", "43", "64", "65", "141", "142"}
         if long_tag_tokens & {"3", "42"}:
             dca_cap_mult = 1.2
         elif long_tag_tokens & {"144"}:
@@ -1638,11 +1651,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         elif long_tag_tokens & self.long_ai_dip_risk_tags:
             dca_cap_mult = 2.0
         elif (long_tag_tokens & risky_long_tags) and not (long_tag_tokens & elite_long_tags):
-            dca_cap_mult = 2.0
+            dca_cap_mult = 1.5
         else:
             dca_cap_mult = 2.8
         max_allowed_total = dca_cap_mult * first_stake
-        remaining_cap = max(0.0, max_allowed_total - trade.stake_amount)
+        remaining_cap = max(0.0, max_allowed_total - effective_stake)
 
         if remaining_cap <= 0:
             log.info("Long DCA Ceiling Reached: %s current_stake=%.2f >= 2.8x initial=%.2f. Blocked further rebuy.", trade.pair, trade.stake_amount, first_stake)
