@@ -1324,12 +1324,15 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         #   trước giá thanh lý của Binance (-95% ROE).
         # -> Sàn Binance TUYỆT ĐỐI không bao giờ có thể chạm vào lệnh để cưỡng chế thanh lý!
         orig_tokens = set(str(orig_tag).split())
+        elite_long_sl_tags = {"1", "2", "43", "61", "62", "64", "65", "141", "142", "161", "163", "171", "173"}
         if trade.is_short:
             hard_sl_threshold = -0.15 if "542" in orig_tokens else -0.35
         elif orig_tokens & self.long_ai_losing_focus_tags:
-            hard_sl_threshold = -0.38
+            hard_sl_threshold = -0.42
         elif orig_tokens & self.long_ai_dip_risk_tags:
-            hard_sl_threshold = -0.45
+            hard_sl_threshold = -0.48
+        elif orig_tokens & elite_long_sl_tags:
+            hard_sl_threshold = -0.72
         else:
             hard_sl_threshold = -0.55
         if current_profit <= hard_sl_threshold:
@@ -1909,8 +1912,8 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         macro_long_mult = 1.0
         long_tier_mult = 1.0
-        elite_long_tags = {"1", "2", "6", "42", "43", "44", "62", "64", "65", "141", "142"}
-        risky_long_tags = {"3", "4", "45", "120"}
+        elite_long_tags = {"1", "2", "43", "61", "62", "64", "65", "141", "142", "161", "163", "171", "173"}
+        risky_long_tags = {"3", "4", "6", "42", "44", "45", "46", "101", "120", "144", "145"}
         etag_tokens = set(str(entry_tag or "").split())
         is_elite_long = side in ("long", "buy") and bool(etag_tokens & elite_long_tags)
         is_risky_long = side in ("long", "buy") and bool(etag_tokens & risky_long_tags) and not is_elite_long

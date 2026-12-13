@@ -78,6 +78,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "862": False,  # Disabled: negative EV (-0.59$ in v2, 66.7% WR)
             "863": True,
             "864": False,  # Disabled: near-zero EV (+0.52$ in v2, 66.7% WR)
+            # Trend/Breakout/Trap Alpha tags (v15.0 - disabled after 365d A/B showed 5m noise SL drag)
+            "821": False,  # Disabled: -470.5$ in 365d A/B (5m noise hits -22% SL & starves 173/64)
+            "822": False,  # Disabled
+            "871": False,  # Disabled: -462.3$ in 365d A/B (5m bull-trap noise at 6x)
         }
         overrides = self.config.get("mm_liquidity_toggles", nfi_params.get("mm_liquidity_toggles", {}))
         if isinstance(overrides, dict):
@@ -88,10 +92,12 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         self.mm_long_tags: List[str] = [
             "801_MM_AI", "802_MM_AI", "803_MM_AI",
             "811_MM_SFP_L", "812_MM_SQZ_L", "813_MM_ABS_L", "814_MM_FLS_L",
+            "821_MM_TREND_PB_L", "822_MM_SQUEEZE_BO_L",
         ]
         self.mm_short_tags: List[str] = [
             "851_MM_AI", "852_MM_AI", "853_MM_AI",
             "861_MM_SFP_S", "862_MM_SQZ_S", "863_MM_DST_S", "864_MM_CAS_S",
+            "871_MM_FAILED_BO_S",
         ]
         self.all_mm_tags: List[str] = self.mm_long_tags + self.mm_short_tags
 
@@ -563,12 +569,12 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rvol"] >= 2.8)
                 & (df["real_taker_buy_ratio"] >= 0.46)
                 & (df["mm_absorption"] >= 2.5)
-                & (df["btc_ret_1h"] >= -0.020)
+                & (df["btc_ret_1h"] >= -0.015)
                 & (df["mm_dist_ema200_1h"] >= -0.10)
                 & (df["mm_rsi_15m"] >= 19.2)
                 & (df["mm_rsi_1h"] >= 21.0)
             )
-            # 802_MM_AI (upgraded v14.5: knife-catch & shallow-pullback guards)
+            # 802_MM_AI (upgraded v14.5: knife-catch & shallow-pullback guards + BTC crash guard)
             c802 = (
                 l_pre
                 & self.tag_toggles.get("802", True)
@@ -579,6 +585,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rsi_15m"] >= 19.2)
                 & (df["mm_rvol"] <= 8.0)
                 & (df["mm_dist_ema200_1h"] <= -0.05)
+                & (df["btc_ret_1h"] >= -0.015)
             )
             l_pre_803 = (
                 has_liq
@@ -596,7 +603,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["real_taker_buy_ratio"] >= 0.52)
                 & (df["mm_lower_wick_ratio"] >= 0.25)
                 & (df["mm_absorption"] >= 1.5)
-                & (df["btc_ret_1h"] >= -0.018)
+                & (df["btc_ret_1h"] >= -0.015)
                 & (df["mm_dist_ema200_1h"] >= -0.115)
                 & (df["mm_rsi_1h"] >= 26.0)
                 & oi_flush_ok_803
@@ -613,7 +620,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
                 feats = self.long_ai["features"]
                 probs = self.long_ai["model"].predict_proba(df.loc[cand_idx, feats])[:, 1]
-                passed_idx = cand_idx[probs >= self.ai_long_threshold]
+                req_mm_l_th = max(float(self.ai_long_threshold), 0.56)
+                passed_idx = cand_idx[probs >= req_mm_l_th]
                 last_l_pos = -1000
                 for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
@@ -769,6 +777,108 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.at[idx, "enter_tag"] = tag
 
         # =====================================================================
+        # TREND / SQUEEZE / BULL-TRAP ALPHA CANDIDATES (821, 822, 871)
+        # =====================================================================
+        if self.enable_mm_long or self.enable_mm_short:
+            e50_1h = df["EMA_50_1h"] if "EMA_50_1h" in df.columns else (df["ema_50_1h"] if "ema_50_1h" in df.columns else None)
+            e200_1h = df["EMA_200_1h"] if "EMA_200_1h" in df.columns else (df["ema_200_1h"] if "ema_200_1h" in df.columns else None)
+            e21_5m = df["ema_21"] if "ema_21" in df.columns else (df["EMA_21"] if "EMA_21" in df.columns else df["close"])
+            e50_5m = df["ema_50"] if "ema_50" in df.columns else (df["EMA_50"] if "EMA_50" in df.columns else df["close"])
+            e200_5m = df["ema_200"] if "ema_200" in df.columns else (df["EMA_200"] if "EMA_200" in df.columns else df["close"])
+            rsi_5m = df["rsi_14"] if "rsi_14" in df.columns else df["mm_rsi_5m"]
+            btc_rsi_1h = df["BTC_RSI_14_1h"] if "BTC_RSI_14_1h" in df.columns else (df["BTC_RSI_14_4h"] if "BTC_RSI_14_4h" in df.columns else pd.Series(50.0, index=df.index))
+
+            if "bb_upperband2" in df.columns and "bb_lowerband2" in df.columns and "bb_middleband2" in df.columns:
+                bb_bw = (df["bb_upperband2"] - df["bb_lowerband2"]) / df["bb_middleband2"].clip(lower=1e-10)
+                bb_up = df["bb_upperband2"]
+            else:
+                bb_bw = pd.Series(0.05, index=df.index)
+                bb_up = df["high"] * 1.05
+
+            body_ratio = (df["close"] - df["open"]).abs() / (df["high"] - df["low"]).clip(lower=1e-10)
+            trend_1h_up = (e50_1h > e200_1h) & (df["close"] > e200_1h * 1.005) if (e50_1h is not None and e200_1h is not None) else (df["mm_dist_ema200_1h"] > 0.005)
+
+            if self.enable_mm_long and self.tag_toggles.get("821", True):
+                c821 = (
+                    has_liq
+                    & (df["enter_long"] == 0)
+                    & (df["enter_short"] == 0)
+                    & trend_1h_up
+                    & (btc_rsi_1h >= 46.0)
+                    & (df["btc_ret_1h"] >= -0.012)
+                    & (df["close"] <= e21_5m * 1.002)
+                    & (df["close"] >= e200_5m * 0.995)
+                    & (rsi_5m >= 35.0)
+                    & (rsi_5m <= 48.0)
+                    & (df["real_taker_buy_ratio"] >= 0.56)
+                    & (df["mm_lower_wick_ratio"] >= 0.30)
+                    & (df["mm_rvol"] >= 1.15)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_821_pos = -1000
+                for idx in df.index[c821]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_821_pos < 12:
+                        continue
+                    last_821_pos = pos
+                    df.at[idx, "enter_long"] = 1
+                    df.at[idx, "enter_tag"] = "821_MM_TREND_PB_L"
+
+            if self.enable_mm_long and self.tag_toggles.get("822", True):
+                bb_squeeze_recent = (bb_bw.shift(1) <= 0.045) | (bb_bw.shift(2) <= 0.045) | (bb_bw.shift(3) <= 0.045)
+                c822 = (
+                    has_liq
+                    & (df["enter_long"] == 0)
+                    & (df["enter_short"] == 0)
+                    & bb_squeeze_recent
+                    & (bb_bw > bb_bw.shift(1))
+                    & (df["close"] > df["open"])
+                    & (body_ratio >= 0.38)
+                    & (df["close"] > e21_5m)
+                    & (df["close"] > e50_5m)
+                    & (rsi_5m >= 48.0)
+                    & (rsi_5m <= 66.0)
+                    & (df["mm_rvol"] >= 1.50)
+                    & (df["real_taker_buy_ratio"] >= 0.55)
+                    & (btc_rsi_1h >= 45.0)
+                    & (df["btc_ret_1h"] >= -0.010)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_822_pos = -1000
+                for idx in df.index[c822]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_822_pos < 24:
+                        continue
+                    last_822_pos = pos
+                    df.at[idx, "enter_long"] = 1
+                    df.at[idx, "enter_tag"] = "822_MM_SQUEEZE_BO_L"
+
+            if self.enable_mm_short and self.tag_toggles.get("871", True):
+                prev_high_72 = df["high"].shift(1).rolling(72, min_periods=24).max()
+                c871 = (
+                    has_liq
+                    & (df["enter_short"] == 0)
+                    & (df["enter_long"] == 0)
+                    & ((df["high"] > prev_high_72) | (df["high"] > bb_up))
+                    & (df["close"] < prev_high_72)
+                    & (df["mm_vwap_z_24h"] >= 1.5)
+                    & (df["mm_upper_wick_ratio"] >= 0.42)
+                    & (rsi_5m >= 62.0)
+                    & (df["mm_rvol"] >= 2.20)
+                    & (df["real_taker_buy_ratio"] <= 0.42)
+                    & (btc_rsi_1h <= 62.0)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_871_pos = -1000
+                for idx in df.index[c871]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_871_pos < 48:
+                        continue
+                    last_871_pos = pos
+                    df.at[idx, "enter_short"] = 1
+                    df.at[idx, "enter_tag"] = "871_MM_FAILED_BO_S"
+
+        # =====================================================================
         # SMART MONEY SHORT CANDIDATES (861-864) + Dedicated LightGBM Short AI v6/v4
         # =====================================================================
         if self.enable_mm_short and self.short_ai_v4 is not None:
@@ -819,6 +929,108 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.at[idx, "enter_short"] = 1
                     df.at[idx, "enter_tag"] = tag
 
+        # =====================================================================
+        # TREND / SQUEEZE / BULL-TRAP ALPHA CANDIDATES (821, 822, 871)
+        # =====================================================================
+        if self.enable_mm_long or self.enable_mm_short:
+            e50_1h = df["EMA_50_1h"] if "EMA_50_1h" in df.columns else (df["ema_50_1h"] if "ema_50_1h" in df.columns else None)
+            e200_1h = df["EMA_200_1h"] if "EMA_200_1h" in df.columns else (df["ema_200_1h"] if "ema_200_1h" in df.columns else None)
+            e21_5m = df["ema_21"] if "ema_21" in df.columns else (df["EMA_21"] if "EMA_21" in df.columns else df["close"])
+            e50_5m = df["ema_50"] if "ema_50" in df.columns else (df["EMA_50"] if "EMA_50" in df.columns else df["close"])
+            e200_5m = df["ema_200"] if "ema_200" in df.columns else (df["EMA_200"] if "EMA_200" in df.columns else df["close"])
+            rsi_5m = df["rsi_14"] if "rsi_14" in df.columns else df["mm_rsi_5m"]
+            btc_rsi_1h = df["BTC_RSI_14_1h"] if "BTC_RSI_14_1h" in df.columns else (df["BTC_RSI_14_4h"] if "BTC_RSI_14_4h" in df.columns else pd.Series(50.0, index=df.index))
+
+            if "bb_upperband2" in df.columns and "bb_lowerband2" in df.columns and "bb_middleband2" in df.columns:
+                bb_bw = (df["bb_upperband2"] - df["bb_lowerband2"]) / df["bb_middleband2"].clip(lower=1e-10)
+                bb_up = df["bb_upperband2"]
+            else:
+                bb_bw = pd.Series(0.05, index=df.index)
+                bb_up = df["high"] * 1.05
+
+            body_ratio = (df["close"] - df["open"]).abs() / (df["high"] - df["low"]).clip(lower=1e-10)
+            trend_1h_up = (e50_1h > e200_1h) & (df["close"] > e200_1h * 1.005) if (e50_1h is not None and e200_1h is not None) else (df["mm_dist_ema200_1h"] > 0.005)
+
+            if self.enable_mm_long and self.tag_toggles.get("821", True):
+                c821 = (
+                    has_liq
+                    & (df["enter_long"] == 0)
+                    & (df["enter_short"] == 0)
+                    & trend_1h_up
+                    & (btc_rsi_1h >= 46.0)
+                    & (df["btc_ret_1h"] >= -0.012)
+                    & (df["close"] <= e21_5m * 1.002)
+                    & (df["close"] >= e200_5m * 0.995)
+                    & (rsi_5m >= 35.0)
+                    & (rsi_5m <= 48.0)
+                    & (df["real_taker_buy_ratio"] >= 0.56)
+                    & (df["mm_lower_wick_ratio"] >= 0.30)
+                    & (df["mm_rvol"] >= 1.15)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_821_pos = -1000
+                for idx in df.index[c821]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_821_pos < 12:
+                        continue
+                    last_821_pos = pos
+                    df.at[idx, "enter_long"] = 1
+                    df.at[idx, "enter_tag"] = "821_MM_TREND_PB_L"
+
+            if self.enable_mm_long and self.tag_toggles.get("822", True):
+                bb_squeeze_recent = (bb_bw.shift(1) <= 0.045) | (bb_bw.shift(2) <= 0.045) | (bb_bw.shift(3) <= 0.045)
+                c822 = (
+                    has_liq
+                    & (df["enter_long"] == 0)
+                    & (df["enter_short"] == 0)
+                    & bb_squeeze_recent
+                    & (bb_bw > bb_bw.shift(1))
+                    & (df["close"] > df["open"])
+                    & (body_ratio >= 0.38)
+                    & (df["close"] > e21_5m)
+                    & (df["close"] > e50_5m)
+                    & (rsi_5m >= 48.0)
+                    & (rsi_5m <= 66.0)
+                    & (df["mm_rvol"] >= 1.50)
+                    & (df["real_taker_buy_ratio"] >= 0.55)
+                    & (btc_rsi_1h >= 45.0)
+                    & (df["btc_ret_1h"] >= -0.010)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_822_pos = -1000
+                for idx in df.index[c822]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_822_pos < 24:
+                        continue
+                    last_822_pos = pos
+                    df.at[idx, "enter_long"] = 1
+                    df.at[idx, "enter_tag"] = "822_MM_SQUEEZE_BO_L"
+
+            if self.enable_mm_short and self.tag_toggles.get("871", True):
+                prev_high_72 = df["high"].shift(1).rolling(72, min_periods=24).max()
+                c871 = (
+                    has_liq
+                    & (df["enter_short"] == 0)
+                    & (df["enter_long"] == 0)
+                    & ((df["high"] > prev_high_72) | (df["high"] > bb_up))
+                    & (df["close"] < prev_high_72)
+                    & (df["mm_vwap_z_24h"] >= 1.5)
+                    & (df["mm_upper_wick_ratio"] >= 0.42)
+                    & (rsi_5m >= 62.0)
+                    & (df["mm_rvol"] >= 2.20)
+                    & (df["real_taker_buy_ratio"] <= 0.42)
+                    & (btc_rsi_1h <= 62.0)
+                    & (df["mm_atr_pct"] <= 0.012)
+                )
+                last_871_pos = -1000
+                for idx in df.index[c871]:
+                    pos = int(df.index.get_loc(idx))
+                    if pos - last_871_pos < 48:
+                        continue
+                    last_871_pos = pos
+                    df.at[idx, "enter_short"] = 1
+                    df.at[idx, "enter_tag"] = "871_MM_FAILED_BO_S"
+
         # Free temporary MM/OI feature columns after scoring (keep exit/sizing columns)
         drop_cols = [
             c for c in df.columns
@@ -862,6 +1074,26 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
         # Keep reference tags 802_MM_AI & 851_MM_AI on exact Exit v1;
         # apply calibrated exits for 852_MM_AI / 853_MM_AI / 801_MM_AI / 803_MM_AI.
+        is_alpha_trend = any(t in orig_tag for t in ("821_MM_TREND_PB_L", "822_MM_SQUEEZE_BO_L", "871_MM_FAILED_BO_S"))
+        if is_alpha_trend:
+            if mfe_roe >= 0.24 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.16:
+                return f"exit_mm_alpha_trail_t3 ( {orig_tag})"
+            if mfe_roe >= 0.15 and current_profit <= 0.115 and current_profit >= 0.090:
+                return f"exit_mm_alpha_trail_t2 ( {orig_tag})"
+            if mfe_roe >= 0.095 and current_profit <= 0.068 and current_profit >= 0.052:
+                return f"exit_mm_alpha_trail_t1 ( {orig_tag})"
+            if mfe_roe >= 0.060 and current_profit <= 0.036 and current_profit >= 0.022:
+                return f"exit_mm_alpha_mfe_protect ( {orig_tag})"
+            hard_sl = -0.20 if "822_MM_SQUEEZE_BO_L" in orig_tag else -0.22
+            if current_profit <= hard_sl:
+                return f"exit_mm_alpha_hard_sl ( {orig_tag})"
+            max_dur = 36.0 if "821_MM_TREND_PB_L" in orig_tag else 24.0
+            if dur_hours >= 12.0 and current_profit <= -0.04:
+                return f"exit_mm_alpha_timestop_12h ( {orig_tag})"
+            if dur_hours >= max_dur:
+                return f"exit_mm_alpha_max_dur ( {orig_tag})"
+            return None
+
         is_opt_short = trade.is_short and (("852_MM_AI" in orig_tag) or ("853_MM_AI" in orig_tag) or ("851_MM_AI" in orig_tag))
         is_opt_801 = (not trade.is_short) and ("801_MM_AI" in orig_tag)
         is_opt_803 = (not trade.is_short) and ("803_MM_AI" in orig_tag)
