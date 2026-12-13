@@ -1912,14 +1912,18 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         macro_long_mult = 1.0
         long_tier_mult = 1.0
+        super_elite_long = {"61", "64", "141", "142", "171", "173"}
         elite_long_tags = {"1", "2", "43", "61", "62", "64", "65", "141", "142", "161", "163", "171", "173"}
         risky_long_tags = {"3", "4", "6", "42", "44", "45", "46", "101", "120", "144", "145"}
         etag_tokens = set(str(entry_tag or "").split())
+        is_super_elite_long = side in ("long", "buy") and bool(etag_tokens & super_elite_long)
         is_elite_long = side in ("long", "buy") and bool(etag_tokens & elite_long_tags)
         is_risky_long = side in ("long", "buy") and bool(etag_tokens & risky_long_tags) and not is_elite_long
 
         if side in ("long", "buy"):
-            if is_elite_long:
+            if is_super_elite_long:
+                long_tier_mult = 1.45 if open_trades_count <= 4 else 1.32
+            elif is_elite_long:
                 long_tier_mult = 1.26 if open_trades_count <= 4 else 1.18
             elif is_risky_long:
                 long_tier_mult = 0.70
@@ -1934,7 +1938,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         target_stake = base_stake * vol_mult * ai_mult * macro_long_mult * long_tier_mult
 
         # Dynamic Margin Buffer & Disciplined Sizing Belts (Khống chế chặt chẽ quanh raw_proposed):
-        if is_elite_long:
+        if is_super_elite_long:
+            if open_trades_count <= 4:
+                max_allowed_stake = 1.75 * raw_proposed
+            elif open_trades_count <= 6:
+                max_allowed_stake = 1.55 * raw_proposed
+            else:
+                max_allowed_stake = 1.35 * raw_proposed
+        elif is_elite_long:
             if open_trades_count <= 4:
                 max_allowed_stake = 1.50 * raw_proposed
             elif open_trades_count <= 6:
