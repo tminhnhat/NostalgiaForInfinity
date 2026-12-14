@@ -77,6 +77,10 @@ def test_tradfi_sfp_long_and_short_triggers():
     df_l.at[idx, "mm_ema50_slope_1h"] = 0.002
     df_l.at[idx, "mm_dist_ema200_1h"] = 0.01
     df_l.at[idx, "mm_ret_5m"] = 0.001
+    df_l.at[idx, "tf_is_weekday"] = 1
+    df_l.at[idx, "tf_in_metals_session"] = 1
+    df_l.at[idx, "tf_hour_utc"] = 10
+    df_l.at[idx, "tf_is_us_open_drive"] = 0
     out_l = sig.populate_entry_trend(df_l, {"pair": "XAU/USDT:USDT"}, is_live_mode=False)
     assert out_l.at[idx, "enter_long"] == 1
     assert out_l.at[idx, "enter_tag"] == "901_TF_SFP_L"
@@ -177,13 +181,20 @@ def test_tradfi_new_entry_tags():
     df_905 = _make_ohlcv(360, base_price=150.0)
     df_905 = sig.populate_indicators(df_905, {"pair": "AAPL/USDT:USDT"}, dp=None, is_live_mode=False)
     idx = df_905.index[-1]
+    df_905.at[idx, "tf_is_weekday"] = 1
+    df_905.at[idx, "tf_in_us_session"] = 1
+    df_905.at[idx, "tf_hour_utc"] = 16
+    df_905.at[idx, "tf_is_us_open_drive"] = 0
+    df_905.at[idx, "tf_is_fri_close"] = 0
     df_905.at[idx, "mm_quote_vol_1h"] = 500_000.0
     df_905.at[idx, "mm_atr_pct"] = 0.0025
     df_905.at[idx, "mm_ema50_slope_1h"] = 0.004
     df_905.at[idx, "mm_dist_ema200_1h"] = 0.020
     df_905.at[idx, "mm_rsi_1h"] = 60.0
+    df_905.at[idx, "mm_rsi_15m"] = 38.0
     df_905.at[idx, "mm_vwap_z_4h"] = -0.6
-    df_905.at[idx, "mm_bb_z_20"] = -1.0
+    df_905.at[idx, "mm_bb_z_20"] = -1.1
+    df_905.at[idx, "mm_lower_wick_ratio"] = 0.32
     df_905.at[idx, "mm_rvol"] = 1.4
     df_905.at[idx, "real_cvd_12_norm"] = 0.015
     df_905.at[idx, "real_taker_buy_ratio"] = 0.58
@@ -214,13 +225,18 @@ def test_tradfi_new_entry_tags():
     df_955 = _make_ohlcv(360, base_price=150.0)
     df_955 = sig.populate_indicators(df_955, {"pair": "NVDA/USDT:USDT"}, dp=None, is_live_mode=False)
     idx = df_955.index[-1]
+    df_955.at[idx, "tf_is_weekday"] = 1
+    df_955.at[idx, "tf_is_us_open_drive"] = 0
+    df_955.at[idx, "tf_is_mon_reopen"] = 0
+    df_955.at[idx, "tf_is_fri_close"] = 0
     df_955.at[idx, "mm_quote_vol_1h"] = 500_000.0
     df_955.at[idx, "mm_atr_pct"] = 0.0025
     df_955.at[idx, "mm_ema50_slope_1h"] = -0.004
     df_955.at[idx, "mm_dist_ema200_1h"] = -0.020
-    df_955.at[idx, "mm_rsi_1h"] = 40.0
-    df_955.at[idx, "mm_vwap_z_4h"] = 0.6
-    df_955.at[idx, "mm_bb_z_20"] = 1.0
+    df_955.at[idx, "mm_rsi_1h"] = 42.0
+    df_955.at[idx, "mm_vwap_z_4h"] = 0.7
+    df_955.at[idx, "mm_bb_z_20"] = 1.1
+    df_955.at[idx, "mm_upper_wick_ratio"] = 0.30
     df_955.at[idx, "mm_rvol"] = 1.4
     df_955.at[idx, "real_cvd_12_norm"] = -0.015
     df_955.at[idx, "real_taker_buy_ratio"] = 0.42
@@ -246,3 +262,48 @@ def test_tradfi_new_entry_tags():
     out_956 = sig.populate_entry_trend(df_956, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
     assert out_956.at[idx, "enter_short"] == 1
     assert out_956.at[idx, "enter_tag"] == "956_TF_DIV_S"
+
+    # 907_TF_COM_L
+    df_907 = _make_ohlcv(360, base_price=2500.0)
+    df_907 = sig.populate_indicators(df_907, {"pair": "XAU/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_907.index[-1]
+    df_907.at[idx, "tf_is_weekday"] = 1
+    df_907.at[idx, "tf_in_metals_session"] = 1
+    df_907.at[idx, "tf_hour_utc"] = 10
+    df_907.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_907.at[idx, "mm_atr_pct"] = 0.0025
+    df_907.at[idx, "mm_dist_ema200_1h"] = 0.015
+    df_907.at[idx, "mm_ema50_slope_1h"] = 0.002
+    df_907.at[idx, "mm_vwap_z_24h"] = -1.2
+    df_907.at[idx, "mm_rsi_15m"] = 34.0
+    df_907.at[idx, "mm_lower_wick_ratio"] = 0.35
+    df_907.at[idx, "mm_rvol"] = 1.4
+    df_907.at[idx, "real_taker_buy_ratio"] = 0.58
+    df_907.at[idx, "mm_ret_5m"] = 0.001
+    out_907 = sig.populate_entry_trend(df_907, {"pair": "XAU/USDT:USDT"}, is_live_mode=False)
+    assert out_907.at[idx, "enter_long"] == 1
+    assert out_907.at[idx, "enter_tag"] == "907_TF_COM_L"
+
+    # 957_TF_SWP24_S
+    df_957 = _make_ohlcv(360, base_price=150.0)
+    df_957 = sig.populate_indicators(df_957, {"pair": "NVDA/USDT:USDT"}, dp=None, is_live_mode=False)
+    idx = df_957.index[-1]
+    df_957.at[idx, "tf_is_weekday"] = 1
+    df_957.at[idx, "tf_is_us_open_drive"] = 0
+    df_957.at[idx, "tf_is_mon_reopen"] = 0
+    df_957.at[idx, "tf_is_fri_close"] = 0
+    df_957.at[idx, "mm_quote_vol_1h"] = 500_000.0
+    df_957.at[idx, "mm_atr_pct"] = 0.0025
+    df_957.at[idx, "high"] = float(df_957.at[idx, "mm_prev_sw_high_24h"]) + 0.5
+    df_957.at[idx, "close"] = float(df_957.at[idx, "mm_prev_sw_high_24h"]) - 0.2
+    df_957.at[idx, "mm_rsi_15m"] = 62.0
+    df_957.at[idx, "mm_ema50_slope_1h"] = 0.001
+    df_957.at[idx, "mm_upper_wick_ratio"] = 0.40
+    df_957.at[idx, "mm_rvol"] = 1.6
+    df_957.at[idx, "mm_vwap_z_24h"] = 1.8
+    df_957.at[idx, "real_cvd_12_norm"] = -0.015
+    df_957.at[idx, "real_taker_buy_ratio"] = 0.42
+    df_957.at[idx, "mm_ret_5m"] = -0.001
+    out_957 = sig.populate_entry_trend(df_957, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
+    assert out_957.at[idx, "enter_short"] == 1
+    assert out_957.at[idx, "enter_tag"] == "957_TF_SWP24_S"

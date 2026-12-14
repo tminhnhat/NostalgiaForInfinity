@@ -21,14 +21,16 @@
     "902": true,
     "903": true,
     "904": true,
-    "905": false,
+    "905": true,
     "906": false,
+    "907": false,
     "951": true,
     "952": true,
     "953": true,
     "954": true,
     "955": false,
-    "956": false
+    "956": false,
+    "957": false
   },
   "pairlists": [
     {

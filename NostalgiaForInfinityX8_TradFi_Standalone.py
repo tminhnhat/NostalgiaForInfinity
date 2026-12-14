@@ -39,11 +39,12 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
 
     # Tag-tier stake multipliers (modeled after NostalgiaForInfinityX8 main strategy)
     base_stake_ratio: float = 0.10
-    high_wr_mode_tags = {"951_TF_SFP_S", "903_TF_FLS_L"}
-    medium_wr_mode_tags = {"954_TF_GAP_S", "902_TF_ABS_L", "904_TF_NYO_L"}
+    high_wr_mode_tags = {"951_TF_SFP_S", "954_TF_GAP_S", "903_TF_FLS_L"}
+    medium_wr_mode_tags = {"902_TF_ABS_L", "904_TF_NYO_L"}
     standard_mode_tags = {
         "901_TF_SFP_L", "952_TF_DST_S", "953_TF_SQZ_S",
-        "905_TF_PBK_L", "906_TF_DIV_L", "955_TF_PBK_S", "956_TF_DIV_S",
+        "905_TF_PBK_L", "906_TF_DIV_L", "907_TF_COM_L",
+        "955_TF_PBK_S", "956_TF_DIV_S", "957_TF_SWP24_S",
     }
 
     high_wr_mode_stake_multiplier: float = 1.50

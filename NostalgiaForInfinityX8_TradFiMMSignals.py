@@ -221,12 +221,14 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             "904": True,
             "905": True,
             "906": True,
+            "907": True,
             "951": True,
             "952": True,
             "953": True,
             "954": True,
             "955": True,
             "956": True,
+            "957": True,
         }
         overrides = self.config.get("mm_tradfi_toggles", nfi_params.get("mm_tradfi_toggles", {}))
         if isinstance(overrides, dict):
@@ -236,11 +238,11 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
 
         self.tradfi_long_tags: List[str] = [
             "901_TF_SFP_L", "902_TF_ABS_L", "903_TF_FLS_L", "904_TF_NYO_L",
-            "905_TF_PBK_L", "906_TF_DIV_L",
+            "905_TF_PBK_L", "906_TF_DIV_L", "907_TF_COM_L",
         ]
         self.tradfi_short_tags: List[str] = [
             "951_TF_SFP_S", "952_TF_DST_S", "953_TF_SQZ_S", "954_TF_GAP_S",
-            "955_TF_PBK_S", "956_TF_DIV_S",
+            "955_TF_PBK_S", "956_TF_DIV_S", "957_TF_SWP24_S",
         ]
         self.all_tradfi_tags: List[str] = self.tradfi_long_tags + self.tradfi_short_tags
         self.data_provider = BinanceMMDataProvider()
@@ -348,6 +350,8 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
 
         sw_low_24h = df["low"].rolling(b24h, min_periods=max(12, b24h // 6)).min().shift(1)
         sw_high_24h = df["high"].rolling(b24h, min_periods=max(12, b24h // 6)).max().shift(1)
+        df["mm_prev_sw_low_24h"] = sw_low_24h.astype(np.float32)
+        df["mm_prev_sw_high_24h"] = sw_high_24h.astype(np.float32)
         df["mm_prev_sw_low_12h"] = df["low"].rolling(b12h, min_periods=max(6, b12h // 6)).min().shift(1).astype(np.float32)
         df["mm_prev_sw_high_12h"] = df["high"].rolling(b12h, min_periods=max(6, b12h // 6)).max().shift(1).astype(np.float32)
         df["mm_dist_swing_low_24h"] = ((df["close"] - sw_low_24h) / df["close"].clip(lower=eps)).fillna(0.05).astype(np.float32)
@@ -421,6 +425,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         df["tf_in_asia_session"] = (is_weekday & (hour_utc >= 0) & (hour_utc <= 7)).astype(np.int8)
         df["tf_in_metals_session"] = (is_weekday & (hour_utc >= 7) & (hour_utc <= 16)).astype(np.int8)
         df["tf_is_off_hours"] = (~(is_weekday & ((hour_utc >= 13) & (hour_utc <= 20)))).astype(np.int8)
+        df["tf_hour_utc"] = hour_utc.astype(np.int8)
 
         # 6. BTC Context (used ONLY for CRYPTO_PROXY pairs)
         if dp is not None and classify_tradfi_asset(pair) == "CRYPTO_PROXY":
@@ -480,6 +485,16 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         if asset_class in ("US_EQUITY", "LEVERAGED_ETF", "CRYPTO_PROXY"):
             guard = guard & (df["tf_is_fri_close"] == 0)
         return guard
+
+    @staticmethod
+    def _in_early_cash_session(df: DataFrame, asset_class: str) -> pd.Series:
+        """Active cash session with >=2h runway before market close (avoids late-day dead entries)."""
+        hr = df["tf_hour_utc"]
+        if asset_class == "ASIA_EQUITY":
+            return (df["tf_in_asia_session"] == 1) & (hr < 7)
+        if asset_class == "COMMODITY":
+            return (df["tf_in_metals_session"] == 1) | ((df["tf_in_us_session"] == 1) & (hr < 19))
+        return (df["tf_in_us_session"] == 1) & (hr < 19)
 
     def _compute_long_candidates(self, df: DataFrame, asset_class: str) -> tuple:
         params = ASSET_CLASS_PARAMS.get(asset_class, ASSET_CLASS_PARAMS["US_EQUITY"])
@@ -567,11 +582,16 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             )
             c905 = pd.Series(False, index=df.index)
             c906 = pd.Series(False, index=df.index)
-            return c901, c902, c903, c904, c905, c906
+            c907 = pd.Series(False, index=df.index)
+            return c901, c902, c903, c904, c905, c906, c907
+
+        in_early_cash = self._in_early_cash_session(df, asset_class)
 
         c901 = (
             pre
             & self.tag_toggles.get("901", True)
+            & in_early_cash
+            & (df["tf_is_us_open_drive"] == 0)
             & sweep_low
             & (df["mm_dist_ema200_1h"] >= 0.005)
             & (df["mm_ema50_slope_1h"] >= 0.001)
@@ -608,21 +628,22 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_dist_ema200_1h"] >= 0.015)
             & (df["mm_rsi_1h"] >= 52.0)
             & (df["mm_rsi_1h"] <= 70.0)
-            & (df["mm_vwap_z_4h"] <= -1.4)
-            & (df["mm_bb_z_20"] <= -1.6)
-            & (df["mm_rsi_15m"] <= 35.0)
+            & (df["mm_vwap_z_4h"] <= -1.25)
+            & (df["mm_bb_z_20"] <= -1.45)
+            & (df["mm_rsi_15m"] <= 38.0)
             & (df["mm_mfi_14"] <= 34.0)
             & (df["mm_lower_wick_ratio"] >= 0.35)
-            & (df["mm_rvol"] >= 1.5)
+            & (df["mm_rvol"] >= 1.35)
             & (df["real_taker_buy_ratio"] >= 0.55)
             & (df["mm_ret_5m"] > 0.0)
         )
 
-        # 904_TF_NYO_L: Cash-session reversal bounce in strong uptrend (removed contradictory 1h CVD)
+        # 904_TF_NYO_L: Early cash-session reversal bounce in strong uptrend (avoids US open drive & late close)
         c904 = (
             pre
             & self.tag_toggles.get("904", True)
-            & in_cash_open
+            & in_early_cash
+            & (df["tf_is_us_open_drive"] == 0)
             & (df["mm_ema50_slope_1h"] >= 0.003)
             & (df["mm_dist_ema200_1h"] >= 0.015)
             & (df["mm_rsi_1h"] >= 52.0)
@@ -634,19 +655,23 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] > 0.0)
         )
 
-        # 905_TF_PBK_L: Strong 1h uptrend pullback to 4h VWAP with CVD & taker buy confirmation
+        # 905_TF_PBK_L (V2): Early cash-session 1h uptrend pullback to 4h VWAP with wick & CVD confirmation
         c905 = (
             pre
             & self.tag_toggles.get("905", True)
+            & in_early_cash
+            & (df["tf_is_us_open_drive"] == 0)
             & (df["mm_ema50_slope_1h"] >= 0.003)
-            & (df["mm_dist_ema200_1h"] >= 0.015)
-            & (df["mm_rsi_1h"] >= 54.0)
-            & (df["mm_rsi_1h"] <= 72.0)
-            & (df["mm_vwap_z_4h"] >= -1.1)
-            & (df["mm_vwap_z_4h"] <= -0.25)
-            & (df["mm_bb_z_20"] <= -0.8)
+            & (df["mm_dist_ema200_1h"] >= 0.012)
+            & (df["mm_rsi_1h"] >= 52.0)
+            & (df["mm_rsi_1h"] <= 70.0)
+            & (df["mm_vwap_z_4h"] >= -1.25)
+            & (df["mm_vwap_z_4h"] <= -0.35)
+            & (df["mm_bb_z_20"] <= -1.0)
+            & (df["mm_rsi_15m"] <= 42.0)
+            & (df["mm_lower_wick_ratio"] >= 0.28)
             & (df["mm_rvol"] >= 1.2)
-            & (df["real_cvd_12_norm"] > 0.005)
+            & (df["real_cvd_12_norm"] > 0.008)
             & (df["real_taker_buy_ratio"] >= 0.54)
             & (df["mm_ret_5m"] > 0.0)
         )
@@ -664,7 +689,23 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] > 0.0)
         )
 
-        return c901, c902, c903, c904, c905, c906
+        # 907_TF_COM_L: Commodity & Asia equity session deep mean-reversion Long
+        c907 = (
+            pre
+            & (asset_class in ("COMMODITY", "ASIA_EQUITY"))
+            & self.tag_toggles.get("907", True)
+            & in_early_cash
+            & (df["mm_dist_ema200_1h"] >= 0.005)
+            & (df["mm_ema50_slope_1h"] >= 0.001)
+            & (df["mm_vwap_z_24h"] <= -1.0)
+            & (df["mm_rsi_15m"] <= 38.0)
+            & (df["mm_lower_wick_ratio"] >= 0.30)
+            & (df["mm_rvol"] >= 1.25)
+            & (df["real_taker_buy_ratio"] >= 0.55)
+            & (df["mm_ret_5m"] > 0.0)
+        )
+
+        return c901, c902, c903, c904, c905, c906, c907
 
     def _compute_short_candidates(self, df: DataFrame, asset_class: str) -> tuple:
         params = ASSET_CLASS_PARAMS.get(asset_class, ASSET_CLASS_PARAMS["US_EQUITY"])
@@ -743,7 +784,8 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             )
             c955 = pd.Series(False, index=df.index)
             c956 = pd.Series(False, index=df.index)
-            return c951, c952, c953, c954, c955, c956
+            c957 = pd.Series(False, index=df.index)
+            return c951, c952, c953, c954, c955, c956, c957
 
         c951 = (
             pre
@@ -811,21 +853,24 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] < 0.0)
         )
 
-        # 955_TF_PBK_S: Strong 1h downtrend shallow pullback to 4h VWAP (with anti-oversold & ATR regime guard)
+        # 955_TF_PBK_S (V2): Hardened 1h downtrend pullback to 4h VWAP (open-drive/reopen + wick + CVD guards)
         c955 = (
             pre
             & self.tag_toggles.get("955", True)
-            & (df["mm_ema50_slope_1h"] <= -0.003)
-            & (df["mm_dist_ema200_1h"] <= -0.012)
-            & (df["mm_rsi_1h"] >= 34.0)
-            & (df["mm_rsi_1h"] <= 46.0)
+            & (df["tf_is_us_open_drive"] == 0)
+            & (df["tf_is_mon_reopen"] == 0)
+            & (df["mm_ema50_slope_1h"] <= -0.0025)
+            & (df["mm_dist_ema200_1h"] <= -0.010)
+            & (df["mm_rsi_1h"] >= 36.0)
+            & (df["mm_rsi_1h"] <= 50.0)
             & (df["mm_atr_regime"] <= 1.6)
-            & (df["mm_vwap_z_4h"] >= 0.25)
-            & (df["mm_vwap_z_4h"] <= 1.1)
-            & (df["mm_bb_z_20"] >= 0.8)
+            & (df["mm_vwap_z_4h"] >= 0.50)
+            & (df["mm_vwap_z_4h"] <= 1.35)
+            & (df["mm_bb_z_20"] >= 1.0)
+            & (df["mm_upper_wick_ratio"] >= 0.25)
             & (df["mm_rvol"] >= 1.2)
-            & (df["real_cvd_12_norm"] < -0.005)
-            & (df["real_taker_buy_ratio"] <= 0.46)
+            & (df["real_cvd_12_norm"] < -0.012)
+            & (df["real_taker_buy_ratio"] <= 0.45)
             & (df["mm_ret_5m"] < 0.0)
         )
 
@@ -842,7 +887,25 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ret_5m"] < 0.0)
         )
 
-        return c951, c952, c953, c954, c955, c956
+        # 957_TF_SWP24_S: 24h high liquidity sweep & retail exhaustion rejection
+        sweep_high_24h = (df["high"] > df["mm_prev_sw_high_24h"]) & (df["close"] < df["mm_prev_sw_high_24h"])
+        c957 = (
+            pre
+            & self.tag_toggles.get("957", True)
+            & (df["tf_is_us_open_drive"] == 0)
+            & (df["tf_is_mon_reopen"] == 0)
+            & sweep_high_24h
+            & (df["mm_rsi_15m"] >= 58.0)
+            & (df["mm_ema50_slope_1h"] <= 0.002)
+            & (df["mm_upper_wick_ratio"] >= 0.35)
+            & (df["mm_rvol"] >= 1.4)
+            & (df["mm_vwap_z_24h"] >= (vwap_z_th + 0.40))
+            & (df["real_cvd_12_norm"] < -0.010)
+            & (df["real_taker_buy_ratio"] <= 0.45)
+            & (df["mm_ret_5m"] < 0.0)
+        )
+
+        return c951, c952, c953, c954, c955, c956, c957
 
     def populate_entry_trend(
         self,
@@ -869,11 +932,11 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                 self._apply_live_snapshot(df, pair)
 
         if self.enable_long:
-            c901, c902, c903, c904, c905, c906 = self._compute_long_candidates(df, asset_class)
+            c901, c902, c903, c904, c905, c906, c907 = self._compute_long_candidates(df, asset_class)
             no_l = df["enter_long"] == 0
             c901, c902, c903, c904 = c901 & no_l, c902 & no_l, c903 & no_l, c904 & no_l
-            c905, c906 = c905 & no_l, c906 & no_l
-            l_cand = df.index[c901 | c902 | c903 | c904 | c905 | c906]
+            c905, c906, c907 = c905 & no_l, c906 & no_l, c907 & no_l
+            l_cand = df.index[c901 | c902 | c903 | c904 | c905 | c906 | c907]
             if len(l_cand) > 0 and self.use_ai_gatekeeper and self.long_ai is not None:
                 setup_arr = np.where(
                     c901.loc[l_cand], 0.0,
@@ -903,17 +966,19 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                     tag = "904_TF_NYO_L"
                 elif c905.at[idx]:
                     tag = "905_TF_PBK_L"
-                else:
+                elif c906.at[idx]:
                     tag = "906_TF_DIV_L"
+                else:
+                    tag = "907_TF_COM_L"
                 df.at[idx, "enter_long"] = 1
                 df.at[idx, "enter_tag"] = tag
 
         if self.enable_short:
-            c951, c952, c953, c954, c955, c956 = self._compute_short_candidates(df, asset_class)
+            c951, c952, c953, c954, c955, c956, c957 = self._compute_short_candidates(df, asset_class)
             no_s = (df["enter_short"] == 0) & (df["enter_long"] == 0)
             c951, c952, c953, c954 = c951 & no_s, c952 & no_s, c953 & no_s, c954 & no_s
-            c955, c956 = c955 & no_s, c956 & no_s
-            s_cand = df.index[c951 | c952 | c953 | c954 | c955 | c956]
+            c955, c956, c957 = c955 & no_s, c956 & no_s, c957 & no_s
+            s_cand = df.index[c951 | c952 | c953 | c954 | c955 | c956 | c957]
             if len(s_cand) > 0 and self.use_ai_gatekeeper and self.short_ai is not None:
                 setup_arr = np.where(
                     c951.loc[s_cand], 0.0,
@@ -943,8 +1008,10 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
                     tag = "954_TF_GAP_S"
                 elif c955.at[idx]:
                     tag = "955_TF_PBK_S"
-                else:
+                elif c956.at[idx]:
                     tag = "956_TF_DIV_S"
+                else:
+                    tag = "957_TF_SWP24_S"
                 df.at[idx, "enter_short"] = 1
                 df.at[idx, "enter_tag"] = tag
 

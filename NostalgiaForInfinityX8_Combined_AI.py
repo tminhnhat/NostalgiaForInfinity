@@ -64,6 +64,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         "120": False,  # 0% WR trong 240d baseline (RENDER -25.96 USDT)
         "4": False,    # 50% WR, kỳ vọng âm nặng (-178.08 USDT trong 240d baseline)
         "542": False,  # Disabled: -6.27 USDT even with order-flow gate & -15% SL
+        "605": False,  # Disabled: negative EV (-2.84 USDT in 365d botlive 200p baseline)
     }
 
     # Liquidity-Tiered Entry Tag Routing & Sizing (3 Tiers based on rolling 24h quote volume)
@@ -103,7 +104,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         "custom_short_745_enable": True,
         "custom_short_746_enable": False,
         "custom_short_747_enable": True,
-        "custom_short_748_enable": True,
+        "custom_short_748_enable": False,
     }
 
     def version(self) -> str:
@@ -779,7 +780,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         thresholds = np.where(is_strong_bull, 0.65, thresholds)
         thresholds = np.where(is_bear_panic, 0.48, thresholds)
-        thresholds = np.where(is_chop, 0.58, thresholds)
+        thresholds = np.where(is_chop, 0.60, thresholds)
 
         if "enter_tag" in df.columns:
             tags_arr = df.loc[indices, "enter_tag"].astype(str).to_numpy()
@@ -1037,12 +1038,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                 guard_750_mask[idx] = True
                             if "751" in toks:
                                 guard_751_mask[idx] = True
+                        guard_748_mask = np.array([("748" in set(t.split()) and "703" not in set(t.split())) for t in c_tags_all], dtype=bool)
                         invalid_sens = (
                             (sens_mask & ((btc_r1h > 48.0) | (pair_r1h > 48.0)))
                             | (guard_702_mask & (real_btc_r1h > 48.0))
                             | (guard_749_mask & (real_btc_r1h > 52.0))
                             | (guard_750_mask & (real_btc_r1h > 48.0))
                             | (guard_751_mask & (real_btc_r1h > 50.0))
+                            | (guard_748_mask & (real_btc_r1h > 46.0))
                         )
                         if np.any(invalid_sens):
                             df.loc[invalid_sens, "enter_short_custom"] = 0
@@ -1065,7 +1068,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                     for k, t_str in enumerate(c_tags_cand):
                         toks = set(t_str.split())
                         is_weak_745_748 = {"745", "748"}.issubset(toks) and not (toks & {"721", "703"})
-                        if (toks & {"701", "705", "706"}) or is_weak_745_748 or (toks == {"721", "731"}):
+                        if (toks & {"701", "705", "706"}) or is_weak_745_748 or (toks == {"721", "731"}) or ("748" in toks):
                             boost[k] = 0.06
                         elif "747" in toks or "750" in toks or {"702", "703", "731"}.issubset(toks):
                             boost[k] = 0.04
@@ -1344,23 +1347,23 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             mfe_roe = (open_rate - min_r) / open_rate * leverage
 
             # Tầng 1: Mega Waterfall Trend (MFE >= +28% ROE = +5.6% spot 5x)
-            # Khóa bảo vệ tại 65% đỉnh MFE, sàn tối thiểu +18% ROE (bắt trọn sóng sập của 745 & 746)
-            if mfe_roe >= 0.28 and current_profit >= 0.18 and current_profit <= mfe_roe * 0.65:
+            # Khóa bảo vệ tại 68% đỉnh MFE, sàn tối thiểu +18% ROE
+            if mfe_roe >= 0.28 and current_profit >= 0.18 and current_profit <= mfe_roe * 0.68:
                 return f"exit_short_adaptive_trailing_mega ( {orig_tag})"
 
-            # Tầng 2: Mid Short Trend (MFE >= +16% ROE = +3.2% spot 5x)
-            # Khóa bảo vệ chắc chắn tại +9.0% ROE
-            if mfe_roe >= 0.16 and current_profit >= 0.090 and current_profit <= mfe_roe * 0.60:
+            # Tầng 2: Mid Short Trend (MFE >= +17% ROE = +3.4% spot 5x)
+            # Khóa bảo vệ chắc chắn tại +10.5% ROE
+            if mfe_roe >= 0.17 and current_profit >= 0.105 and current_profit <= mfe_roe * 0.62:
                 return f"exit_short_adaptive_trailing_mid ( {orig_tag})"
 
-            # Tầng 2.5: Low-Mid Short Trend (MFE >= +12% ROE = +2.4% spot 5x)
-            # Khóa bảo vệ chắc chắn tại 60% đỉnh MFE, sàn tối thiểu +6.5% ROE
-            if mfe_roe >= 0.12 and current_profit >= 0.065 and current_profit <= mfe_roe * 0.60:
+            # Tầng 2.5: Low-Mid Short Trend (MFE >= +12.5% ROE = +2.5% spot 5x)
+            # Khóa bảo vệ chắc chắn tại 62% đỉnh MFE, sàn tối thiểu +7.2% ROE
+            if mfe_roe >= 0.125 and current_profit >= 0.072 and current_profit <= mfe_roe * 0.62:
                 return f"exit_short_adaptive_trailing_mid ( {orig_tag})"
 
-            # Tầng 3: Scalp Short Lock (MFE >= +8.0% ROE = +1.6% spot 5x)
-            # Khóa bảo vệ chắc chắn +3.5% ROE khi nhịp rơi hồi lại
-            if mfe_roe >= 0.080 and current_profit >= 0.035 and current_profit <= 0.055:
+            # Tầng 3: Scalp Short Lock (MFE >= +10.5% ROE = +2.1% spot 5x)
+            # Cho phép lệnh thở rộng hơn trước khi khóa +5.0% ROE
+            if mfe_roe >= 0.105 and current_profit >= 0.050 and current_profit <= 0.070:
                 return f"exit_short_adaptive_trailing_scalp ( {orig_tag})"
 
         # =========================================================================
@@ -1426,21 +1429,19 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                             if current_rate > float(e200_1h):
                                 return f"exit_ai_early_macro_cut ( {orig_tag})"
 
-            # 1. AI Trailing Profit Lock (v13.2 - Giữ runner cho Short):
-            # Tầng 1: Đạt MFE >= +7.5% ROE nhưng tụt về <= +2.8% ROE (tối thiểu +1.2% ROE):
-            if mfe_lev >= 0.075 and current_profit <= 0.028 and current_profit >= 0.012:
+            # 1. AI Trailing Profit Lock (v14.1 - Cân bằng WR & AvgWin cho Short):
+            # Tầng 1: Đạt MFE >= +9.0% ROE nhưng tụt về <= +3.8% ROE (tối thiểu +2.0% ROE):
+            if mfe_lev >= 0.090 and current_profit <= 0.038 and current_profit >= 0.020:
                 return f"exit_ai_profit_lock ( {orig_tag})"
 
-            # Tầng 2: Đạt MFE >= +12.0% ROE nhưng tụt về <= +5.2% ROE (tối thiểu +2.8% ROE):
-            if mfe_lev >= 0.120 and current_profit <= 0.052 and current_profit >= 0.028:
+            # Tầng 2: Đạt MFE >= +13.5% ROE nhưng tụt về <= +6.8% ROE (tối thiểu +4.0% ROE):
+            if mfe_lev >= 0.135 and current_profit <= 0.068 and current_profit >= 0.040:
                 return f"exit_ai_profit_lock ( {orig_tag})"
 
             # 2. AI Dynamic Reversal Harvest (Uncapped Runner Engine):
-            # Chốt lời chủ động CHỈ khi có nến phản đảo chiều thực sự:
-            # Rút chân râu dưới mạnh (l_wick >= 30%) kết hợp nảy qua EMA 21 5m HOẶC RSI 14 bật lên > 45.0 khi đang có lãi (current_profit >= +4.8% ROE).
-            # Gỡ bỏ trần +7.0% để cho phép các lệnh Short chạy hết biên độ xu hướng giảm với Adaptive Trailing.
-            if current_profit >= 0.048 and hasattr(self, "dp") and self.dp is not None:
-                df_pair, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            # Chốt lời chủ động CHỈ khi có nến phản đảo chiều thực sự (l_wick >= 32% & current_profit >= +6.0% ROE).
+            if current_profit >= 0.060 and hasattr(self, "dp") and self.dp is not None:
+                df_pair, _ = dp.get_analyzed_dataframe(pair, self.timeframe) if False else self.dp.get_analyzed_dataframe(pair, self.timeframe)
                 if len(df_pair) > 0:
                     current_rows = df_pair.loc[df_pair["date"] <= current_time]
                     if len(current_rows) > 0:
@@ -1449,7 +1450,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                         rsi = last_c.get("rsi_14", 50.0)
                         e21_5m = last_c.get("ema_21", None) or last_c.get("EMA_21", None)
                         is_bouncing = (rsi > 45.0) or (e21_5m is not None and not np.isnan(float(e21_5m)) and current_rate >= float(e21_5m))
-                        if l_wick >= 0.30 and is_bouncing:
+                        if l_wick >= 0.32 and is_bouncing:
                             return f"exit_ai_reversal_harvest ( {orig_tag})"
 
             # 3. AI TIME-DECAY & DRIFT SOFT EXIT (Miễn mốc 12h cho các setup macro 4h/1d như 750, 751):
@@ -1871,7 +1872,9 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 val_prob = last_c.get("ai_short_prob", None)
                 if val_prob is not None and not np.isnan(val_prob) and val_prob > 0:
                     p = float(val_prob)
-                    if p >= 0.72:
+                    if p >= 0.78:
+                        ai_mult = 1.35
+                    elif p >= 0.68:
                         ai_mult = 1.25
                     elif p < 0.60:
                         ai_mult = 0.85
@@ -1931,8 +1934,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         if side in ("short", "sell"):
             etag = str(entry_tag or "")
 
-            # Tầng 1: Elite High-WR Short Tags (Track-record xuất sắc: 562, 542, 706, 724, 721, 741-743, 748, tổ hợp 702 703 731)
-            tier1_elite_tags = ("562", "542", "706", "724", "721", "711", "741", "742", "743", "748", "749", "750", "751", "702 703 731", "701 702 703 731", "701 703 706 731", "743 744", "702 703 705 731")
+            # Tầng 1: Elite High-WR Short Tags
+            tier1_elite_tags = ("562", "542", "501", "502", "852_MM_AI", "853_MM_AI", "863_MM_DST_S", "706", "724", "721", "711", "741", "742", "743", "748", "749", "750", "751", "702 703 731", "701 702 703 731", "701 703 706 731", "743 744", "702 703 705 731")
+            super_elite_short = ("562", "852_MM_AI", "853_MM_AI", "501", "502")
+            is_super_elite = any(t in etag.split() or t in etag for t in super_elite_short)
             is_tier1 = any(t in etag.split() or t in etag for t in tier1_elite_tags)
 
             # Tầng 2: Standard AI Short Tags
@@ -1946,27 +1951,39 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 base_stake = 0.40 * raw_proposed
                 target_stake = base_stake * vol_mult * ai_mult
                 max_allowed_stake = 0.45 * raw_proposed
+            elif is_super_elite and open_shorts_count == 0:
+                base_stake = 2.15 * raw_proposed if open_trades_count <= 5 else 1.95 * raw_proposed
+                target_stake = base_stake * vol_mult * ai_mult
+            elif is_super_elite and open_shorts_count == 1:
+                base_stake = 1.80 * raw_proposed
+                target_stake = base_stake * vol_mult * ai_mult
             elif is_tier1 and open_shorts_count == 0:
-                base_stake = 1.34 * raw_proposed if open_trades_count <= 5 else 1.24 * raw_proposed
+                base_stake = 1.65 * raw_proposed if open_trades_count <= 5 else 1.50 * raw_proposed
                 target_stake = base_stake * vol_mult * ai_mult
             elif is_tier1 and open_shorts_count == 1:
-                base_stake = 1.18 * raw_proposed
+                base_stake = 1.40 * raw_proposed
                 target_stake = base_stake * vol_mult * ai_mult
             elif is_tier2:
                 base_stake = 1.05 * raw_proposed
                 target_stake = base_stake * vol_mult * ai_mult
 
             # Short Concurrent Double-Drawdown Guard:
-            if open_shorts_count >= 2:
-                max_allowed_stake = 0.85 * raw_proposed
+            if open_shorts_count >= 3:
+                max_allowed_stake = (1.15 * raw_proposed) if is_super_elite else (0.85 * raw_proposed)
+            elif open_shorts_count == 2:
+                max_allowed_stake = (1.50 * raw_proposed) if is_super_elite else ((1.25 * raw_proposed) if is_tier1 else (0.95 * raw_proposed))
             elif open_shorts_count == 1:
-                max_allowed_stake = (1.12 * raw_proposed) if is_tier1 else (1.00 * raw_proposed)
+                max_allowed_stake = (2.00 * raw_proposed) if is_super_elite else ((1.50 * raw_proposed) if is_tier1 else (1.05 * raw_proposed))
             elif is_incubator:
                 max_allowed_stake = 0.45 * raw_proposed
+            elif is_super_elite and open_trades_count <= 5:
+                max_allowed_stake = 2.40 * raw_proposed
+            elif is_super_elite and open_trades_count <= 6:
+                max_allowed_stake = 2.10 * raw_proposed
             elif is_tier1 and open_trades_count <= 5:
-                max_allowed_stake = 1.52 * raw_proposed
+                max_allowed_stake = 1.80 * raw_proposed
             elif is_tier1 and open_trades_count <= 6:
-                max_allowed_stake = 1.32 * raw_proposed
+                max_allowed_stake = 1.60 * raw_proposed
             elif is_tier2 and open_trades_count <= 6:
                 max_allowed_stake = 1.15 * raw_proposed
             else:

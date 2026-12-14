@@ -74,10 +74,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "852": True,
             "853": True,
             # Smart Money Short v4 tags (independent AI Gatekeeper v4)
-            "861": True,
-            "862": True,
+            "861": False,  # Disabled: lowest WR (71.8%) and near-zero EV (+8.7$ in 365d baseline)
+            "862": False,  # Disabled: negative EV (-0.59$ in v2, 66.7% WR)
             "863": True,
-            "864": True,
+            "864": False,  # Disabled: near-zero EV (+0.52$ in v2, 66.7% WR)
         }
         overrides = self.config.get("mm_liquidity_toggles", nfi_params.get("mm_liquidity_toggles", {}))
         if isinstance(overrides, dict):
@@ -458,6 +458,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             & (df["mm_rvol"] >= 1.5)
             & (df["mm_vwap_z_24h"] >= 1.6)
             & (df["btc_ret_24h"] <= -0.010)
+            & (df["btc_ret_1h"] <= 0.008)
             & (df["mm_dist_ema200_1h"] <= -0.04)
         )
         sqz_fund_s_ok = (df["funding_rate_z"] >= 1.0) | (df["funding_rate"] >= 0.00020)
@@ -792,6 +793,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 feats = self.short_ai_v4["features"]
                 probs = self.short_ai_v4["model"].predict_proba(df.loc[sm_s_cand, feats])[:, 1]
                 th_map = dict(self.short_ai_v4.get("thresholds", {0: 0.60, 1: 0.60, 2: 0.60, 3: 0.60}))
+                th_map[0] = max(float(th_map.get(0, 0.60)), 0.72)
+                th_map[2] = max(float(th_map.get(2, 0.60)), 0.66)
                 th_map[3] = max(float(th_map.get(3, 0.60)), 0.823)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
