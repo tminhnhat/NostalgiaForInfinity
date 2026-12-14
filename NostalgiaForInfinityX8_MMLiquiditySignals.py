@@ -60,14 +60,14 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         )
 
         self.tag_toggles: Dict[str, bool] = {
-            # v13.7 Core proven tags (AI v2 - untouched)
-            "801": False,  # Disabled: -7.75 USDT in 365d (82.4% WR, negative EV)
-            "802": False,  # Disabled: -18.05 USDT in 365d (11 hard SLs)
-            "803": False,  # Disabled: -7.65 USDT in 365d (76.9% WR, negative EV)
+            # v13.7 Core proven tags (AI v2)
+            "801": True,   # Enabled: optimized guards + calibrated exit (+1.75 USDT 365d)
+            "802": True,   # Enabled: calibrated exit (+28.52 USDT 365d)
+            "803": True,   # Enabled: optimized guards + exit (+2.99 USDT 365d)
             # Smart Money v4 tags (independent AI Gatekeeper v4)
             "811": True,
             "812": False,  # Disabled: -30.98 USDT even with redesigned entry logic (57.1% WR)
-            "813": False,  # Disabled: -0.94 USDT in 365d (66.7% WR)
+            "813": True,   # Enabled: tighter entry + BTC 4h guard (+1.29 USDT 365d)
             "814": True,
             # v13.7 Core short tags (AI v2 - untouched)
             "851": False,  # Disabled: only 1 trade (+0.85 USDT) after overlap with 852
@@ -82,7 +82,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "821": False,  # Disabled: -470.5$ in 365d A/B (5m noise hits -22% SL & starves 173/64)
             "822": False,  # Disabled
             "871": False,  # Disabled: -462.3$ in 365d A/B (5m bull-trap noise at 6x)
-            "872": False,  # Disabled: -377.83$ in 365d A/B (2175 trades, 64.1% WR)
+            "872": False,  # Disabled: best A/B still -2.37 USDT after guards/exit tuning
         }
         overrides = self.config.get("mm_liquidity_toggles", nfi_params.get("mm_liquidity_toggles", {}))
         if isinstance(overrides, dict):
@@ -409,13 +409,13 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
         c813 = (
             sm_l_pre
             & toggles.get("813", True)
-            & (df["btc_ret_4h"] >= -0.024)
-            & (df["btc_ret_24h"] >= -0.068)
+            & (df["btc_ret_4h"] >= -0.014)
+            & (df["btc_ret_24h"] >= -0.050)
             & (df["mm_vwap_z_24h"] <= -1.35)
             & (df["mm_vwap_z_24h"] >= -5.50)
             & (df["mm_rsi_15m"] <= 45.0)
-            & (df["mm_rvol"] >= 1.40)
-            & (df["mm_absorption"] >= 3.00)
+            & (df["mm_rvol"] >= 1.80)
+            & (df["mm_absorption"] >= 3.50)
             & whale_ok_l
             & (df["real_cvd_div_long"] > 0.012)
             & (df["real_taker_buy_ratio"] >= 0.46)
@@ -569,9 +569,10 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_lower_wick_ratio"] >= 0.45)
                 & (df["mm_rvol"] >= 2.8)
                 & (df["real_taker_buy_ratio"] >= 0.46)
-                & (df["mm_absorption"] >= 2.5)
+                & (df["mm_absorption"] >= 3.0)
                 & (df["btc_ret_1h"] >= -0.015)
-                & (df["mm_dist_ema200_1h"] >= -0.10)
+                & (df["btc_ret_4h"] >= -0.020)
+                & (df["mm_dist_ema200_1h"] >= -0.08)
                 & (df["mm_rsi_15m"] >= 19.2)
                 & (df["mm_rsi_1h"] >= 21.0)
             )
@@ -587,6 +588,8 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rvol"] <= 8.0)
                 & (df["mm_dist_ema200_1h"] <= -0.05)
                 & (df["btc_ret_1h"] >= -0.015)
+                & (df["btc_ret_4h"] >= -0.020)
+                & (df["mm_rsi_1h"] >= 24.0)
             )
             l_pre_803 = (
                 has_liq
@@ -596,15 +599,16 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 & (df["mm_rsi_15m"] < 28.0)
                 & (df["mm_rvol"] >= 2.2)
             )
-            oi_flush_ok_803 = (df["oi_chg_1h"] <= -0.012) | df["oi_chg_1h"].isna()
+            oi_flush_ok_803 = (df["oi_chg_1h"] <= -0.020) | df["oi_chg_1h"].isna()
             c803 = (
                 l_pre_803
                 & self.tag_toggles.get("803", True)
                 & (df["mm_dist_vwap_24h"] <= -0.050)
-                & (df["real_taker_buy_ratio"] >= 0.52)
+                & (df["real_taker_buy_ratio"] >= 0.55)
                 & (df["mm_lower_wick_ratio"] >= 0.25)
                 & (df["mm_absorption"] >= 1.5)
                 & (df["btc_ret_1h"] >= -0.015)
+                & (df["btc_ret_4h"] >= -0.025)
                 & (df["mm_dist_ema200_1h"] >= -0.115)
                 & (df["mm_rsi_1h"] >= 26.0)
                 & oi_flush_ok_803
@@ -621,7 +625,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
                 feats = self.long_ai["features"]
                 probs = self.long_ai["model"].predict_proba(df.loc[cand_idx, feats])[:, 1]
-                req_mm_l_th = max(float(self.ai_long_threshold), 0.56)
+                req_mm_l_th = max(float(self.ai_long_threshold), 0.60)
                 passed_idx = cand_idx[probs >= req_mm_l_th]
                 last_l_pos = -1000
                 for idx in passed_idx:
@@ -673,7 +677,7 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 probs = self.long_ai_v4["model"].predict_proba(df.loc[sm_l_cand, feats])[:, 1]
                 th_map = dict(self.long_ai_v4.get("thresholds", {0: 0.60, 1: 0.58, 2: 0.60, 3: 0.60}))
                 th_map[1] = max(float(th_map.get(1, 0.60)), 0.66)
-                th_map[2] = max(float(th_map.get(2, 0.60)), 0.854)
+                th_map[2] = max(float(th_map.get(2, 0.60)), 0.86)
                 req_th = np.array([th_map.get(int(s), 0.60) for s in setup_arr], dtype=np.float32)
                 passed_mask = probs >= req_th
                 passed_idx = sm_l_cand[passed_mask]
@@ -884,13 +888,19 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     has_liq
                     & (df["enter_short"] == 0)
                     & (df["enter_long"] == 0)
-                    & (df["mm_rsi_15m"] >= 68.0)
-                    & (df["mm_vwap_z_24h"] >= 2.2)
+                    & (df["mm_rsi_15m"] >= 70.0)
+                    & (df["mm_vwap_z_24h"] >= 2.4)
                     & (df["mm_upper_wick_ratio"] >= 0.32)
-                    & (df["real_taker_buy_ratio"] <= 0.45)
-                    & (df["mm_rvol"] >= 1.80)
+                    & (df["real_taker_buy_ratio"] <= 0.42)
+                    & (df["mm_rvol"] >= 2.0)
                     & (df["btc_ret_1h"] <= 0.015)
+                    & (df["btc_ret_24h"] <= -0.005)
+                    & (df["btc_ret_4h"] <= 0.005)
+                    & (btc_rsi_1h <= 60.0)
+                    & (df["mm_quote_vol_1h"] >= 1_000_000.0)
+                    & (df["mm_atr_pct"] >= 0.004)
                     & (df["mm_atr_pct"] <= 0.012)
+                    & (df["mm_dist_ema200_1h"] <= 0.02)
                 )
                 cand_872 = df.index[c872]
                 if len(cand_872) > 0:
@@ -899,11 +909,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.loc[cand_872, "mm_setup_type"] = np.float32(2.0)
                     feats = self.short_ai_v4["features"]
                     probs_872 = self.short_ai_v4["model"].predict_proba(df.loc[cand_872, feats])[:, 1]
-                    passed_872 = cand_872[probs_872 >= 0.68]
+                    passed_872 = cand_872[probs_872 >= 0.78]
                     last_872_pos = -1000
                     for idx in passed_872:
                         pos = int(df.index.get_loc(idx))
-                        if pos - last_872_pos < 48:
+                        if pos - last_872_pos < 96:
                             continue
                         last_872_pos = pos
                         df.at[idx, "enter_short"] = 1
@@ -1067,13 +1077,19 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     has_liq
                     & (df["enter_short"] == 0)
                     & (df["enter_long"] == 0)
-                    & (df["mm_rsi_15m"] >= 68.0)
-                    & (df["mm_vwap_z_24h"] >= 2.2)
+                    & (df["mm_rsi_15m"] >= 70.0)
+                    & (df["mm_vwap_z_24h"] >= 2.4)
                     & (df["mm_upper_wick_ratio"] >= 0.32)
-                    & (df["real_taker_buy_ratio"] <= 0.45)
-                    & (df["mm_rvol"] >= 1.80)
+                    & (df["real_taker_buy_ratio"] <= 0.42)
+                    & (df["mm_rvol"] >= 2.0)
                     & (df["btc_ret_1h"] <= 0.015)
+                    & (df["btc_ret_24h"] <= -0.005)
+                    & (df["btc_ret_4h"] <= 0.005)
+                    & (btc_rsi_1h <= 60.0)
+                    & (df["mm_quote_vol_1h"] >= 1_000_000.0)
+                    & (df["mm_atr_pct"] >= 0.004)
                     & (df["mm_atr_pct"] <= 0.012)
+                    & (df["mm_dist_ema200_1h"] <= 0.02)
                 )
                 cand_872 = df.index[c872]
                 if len(cand_872) > 0:
@@ -1082,11 +1098,11 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                     df.loc[cand_872, "mm_setup_type"] = np.float32(2.0)
                     feats = self.short_ai_v4["features"]
                     probs_872 = self.short_ai_v4["model"].predict_proba(df.loc[cand_872, feats])[:, 1]
-                    passed_872 = cand_872[probs_872 >= 0.68]
+                    passed_872 = cand_872[probs_872 >= 0.78]
                     last_872_pos = -1000
                     for idx in passed_872:
                         pos = int(df.index.get_loc(idx))
-                        if pos - last_872_pos < 48:
+                        if pos - last_872_pos < 96:
                             continue
                         last_872_pos = pos
                         df.at[idx, "enter_short"] = 1
@@ -1157,7 +1173,9 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
         is_opt_short = trade.is_short and (("852_MM_AI" in orig_tag) or ("853_MM_AI" in orig_tag) or ("851_MM_AI" in orig_tag))
         is_opt_801 = (not trade.is_short) and ("801_MM_AI" in orig_tag)
+        is_opt_802 = (not trade.is_short) and ("802_MM_AI" in orig_tag)
         is_opt_803 = (not trade.is_short) and ("803_MM_AI" in orig_tag)
+        is_872 = "872_MM_BLOWOFF_S" in orig_tag
         is_sm_calibrated = any(
             t in orig_tag for t in ("812_MM_SQZ_L", "813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
         )
@@ -1193,6 +1211,34 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                 return f"exit_mm_sm_timestop_6h ( {orig_tag})"
             if dur_hours >= 24.0:
                 return f"exit_mm_sm_max_24h ( {orig_tag})"
+            return None
+
+        if is_872:
+            if mfe_roe >= 0.35 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.25:
+                return f"exit_mm_sm_trail_t4 ( {orig_tag})"
+            if mfe_roe >= 0.24 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.16:
+                return f"exit_mm_sm_trail_t3 ( {orig_tag})"
+            if mfe_roe >= 0.165 and current_profit <= 0.130 and current_profit >= 0.105:
+                return f"exit_mm_sm_trail_t2 ( {orig_tag})"
+            if mfe_roe >= 0.140 and current_profit <= 0.108 and current_profit >= 0.092:
+                return f"exit_mm_sm_trail_t1 ( {orig_tag})"
+            if mfe_roe >= 0.123 and current_profit <= 0.092 and current_profit >= 0.078:
+                return f"exit_mm_sm_mfe_protect ( {orig_tag})"
+            if current_profit >= 0.125 and dp is not None:
+                df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
+                if len(df_pair) > 0:
+                    rows = df_pair.loc[df_pair["date"] <= current_time]
+                    if len(rows) > 0:
+                        vw = rows.iloc[-1].get("mm_vwap_4h", np.nan)
+                        if vw is not None and not np.isnan(float(vw)):
+                            if current_rate <= float(vw):
+                                return f"exit_mm_vwap_reversion ( {orig_tag})"
+            if current_profit <= -0.14:
+                return f"exit_mm_sm_hard_sl ( {orig_tag})"
+            if dur_hours >= 8.0 and current_profit <= -0.03:
+                return f"exit_mm_sm_timestop_8h ( {orig_tag})"
+            if dur_hours >= 48.0:
+                return f"exit_mm_sm_max_48h ( {orig_tag})"
             return None
 
         if is_sm_momentum or is_sm_sfp or is_sm_abs:
@@ -1290,10 +1336,40 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                             if current_rate >= float(vw):
                                 return f"exit_mm_vwap_reversion ( {orig_tag})"
 
-            if current_profit <= -0.36:
+            if current_profit <= -0.20:
                 return f"exit_mm_long_hard_sl ( {orig_tag})"
+            if dur_hours >= 18.0 and current_profit <= -0.04:
+                return f"exit_mm_long_timestop_18h ( {orig_tag})"
             if dur_hours >= 144.0:
                 return f"exit_mm_long_max_144h ( {orig_tag})"
+            return None
+
+        if is_opt_802:
+            if mfe_roe >= 0.30 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.22:
+                return f"exit_mm_trail_t4 ( {orig_tag})"
+            if mfe_roe >= 0.20 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.14:
+                return f"exit_mm_trail_t3 ( {orig_tag})"
+            if mfe_roe >= 0.13 and current_profit <= 0.095 and current_profit >= 0.075:
+                return f"exit_mm_trail_t2 ( {orig_tag})"
+            if mfe_roe >= 0.088 and current_profit <= 0.068 and current_profit >= 0.054:
+                return f"exit_mm_trail_t1 ( {orig_tag})"
+            if mfe_roe >= 0.070 and current_profit <= 0.056 and current_profit >= 0.040:
+                return f"exit_mm_mfe_protect ( {orig_tag})"
+            if current_profit >= 0.075 and dp is not None:
+                df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
+                if len(df_pair) > 0:
+                    rows = df_pair.loc[df_pair["date"] <= current_time]
+                    if len(rows) > 0:
+                        vw = rows.iloc[-1].get("mm_vwap_4h", np.nan)
+                        if vw is not None and not np.isnan(float(vw)):
+                            if current_rate >= float(vw):
+                                return f"exit_mm_vwap_reversion ( {orig_tag})"
+            if current_profit <= -0.22:
+                return f"exit_mm_long_hard_sl ( {orig_tag})"
+            if dur_hours >= 24.0 and current_profit <= -0.05:
+                return f"exit_mm_long_timestop_24h ( {orig_tag})"
+            if dur_hours >= 72.0:
+                return f"exit_mm_long_max_72h ( {orig_tag})"
             return None
 
         if is_opt_803:
@@ -1319,13 +1395,15 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
                             if current_rate >= float(vw):
                                 return f"exit_mm_vwap_reversion ( {orig_tag})"
 
-            if current_profit <= -0.32:
+            if current_profit <= -0.24:
                 return f"exit_mm_long_hard_sl ( {orig_tag})"
+            if dur_hours >= 24.0 and current_profit <= -0.05:
+                return f"exit_mm_long_timestop_24h ( {orig_tag})"
             if dur_hours >= 144.0:
                 return f"exit_mm_long_max_144h ( {orig_tag})"
             return None
 
-        # 1. Exit v1 Adaptive Trailing Profit Lock (untouched for 802/851)
+        # 1. Exit v1 Adaptive Trailing Profit Lock (untouched for 851)
         if mfe_roe >= 0.30 and current_profit <= mfe_roe - 0.06 and current_profit >= 0.22:
             return f"exit_mm_trail_t4 ( {orig_tag})"
         if mfe_roe >= 0.20 and current_profit <= mfe_roe - 0.05 and current_profit >= 0.14:
