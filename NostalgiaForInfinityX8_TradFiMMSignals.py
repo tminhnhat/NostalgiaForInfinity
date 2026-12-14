@@ -247,6 +247,15 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         self.all_tradfi_tags: List[str] = self.tradfi_long_tags + self.tradfi_short_tags
         self.data_provider = BinanceMMDataProvider()
 
+        exit_cfg = self.config.get("tradfi_exit_config", nfi_params.get("tradfi_exit_config", {}))
+        if not isinstance(exit_cfg, dict):
+            exit_cfg = {}
+        self.exit_cfg: Dict[str, float] = {}
+        for _key in ("hard_sl", "timestop_hours", "timestop_roe", "max_hours", "vwap_early_profit", "vwap_early_hours"):
+            _val = exit_cfg.get(_key)
+            if _val is not None:
+                self.exit_cfg[_key] = float(_val)
+
         self.use_ai_gatekeeper: bool = bool(
             self.config.get("tradfi_use_ai_gatekeeper", nfi_params.get("tradfi_use_ai_gatekeeper", False))
         )
@@ -1026,8 +1035,10 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         current_profit: float,
         dp=None,
         timeframe: str = "5m",
+        exit_cfg: Optional[dict] = None,
     ) -> Optional[str]:
         """TradFi-calibrated Exit Engine (6.0x leverage, MFE tiers + 4h VWAP reversion)."""
+        cfg = exit_cfg or {}
         orig_tag = getattr(trade, "enter_tag", "") or "TF_MM"
         leverage = float(getattr(trade, "leverage", 6.0) or 6.0)
         open_rate = float(trade.open_rate)
@@ -1041,9 +1052,22 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             mfe_roe = (best_rate - open_rate) / open_rate * leverage
 
         is_5m = str(timeframe) == "5m"
-        hard_sl = -0.085 if is_5m else -0.13
-        ts_hours = 6.0 if is_5m else 8.0
-        ts_roe = -0.028 if is_5m else -0.035
+        hard_sl = cfg.get("hard_sl")
+        if hard_sl is None:
+            hard_sl = -0.085 if is_5m else -0.13
+        ts_hours = cfg.get("timestop_hours")
+        if ts_hours is None:
+            ts_hours = 6.0 if is_5m else 8.0
+        ts_roe = cfg.get("timestop_roe")
+        if ts_roe is None:
+            ts_roe = -0.028 if is_5m else -0.035
+        max_hours = cfg.get("max_hours")
+        if max_hours is None:
+            max_hours = 24.0
+        vwap_early_profit = cfg.get("vwap_early_profit")
+        vwap_early_hours = cfg.get("vwap_early_hours")
+        if vwap_early_hours is None:
+            vwap_early_hours = 5.0
 
         # Hard SL checked before MFE lock
         if current_profit <= hard_sl:
@@ -1060,7 +1084,16 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             return f"exit_tf_mfe_protect ( {orig_tag})"
 
         # VWAP 4h mean-reversion take-profit once ROE >= 6.0% (or >= 4.0% after 4h)
-        if (current_profit >= 0.060 or (current_profit >= 0.040 and dur_hours >= 4.0)) and dp is not None:
+        early_vwap = (
+            vwap_early_profit is not None
+            and current_profit >= float(vwap_early_profit)
+            and dur_hours >= float(vwap_early_hours)
+        )
+        if (
+            current_profit >= 0.060
+            or (current_profit >= 0.040 and dur_hours >= 4.0)
+            or early_vwap
+        ) and dp is not None:
             df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)
             if len(df_pair) > 0:
                 rows = df_pair.loc[df_pair["date"] <= current_time]
@@ -1086,6 +1119,6 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         )
         if not is_market_closed and dur_hours >= ts_hours and current_profit <= ts_roe:
             return f"exit_tf_timestop_8h ( {orig_tag})"
-        if dur_hours >= 24.0:
+        if dur_hours >= max_hours:
             return f"exit_tf_max_24h ( {orig_tag})"
         return None

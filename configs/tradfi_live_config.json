@@ -31,6 +31,9 @@
     "956": false,
     "957": false
   },
+  "tradfi_exit_config": {
+    "timestop_roe": -0.05
+  },
   "pairlists": [
     {
       "method": "StaticPairList"

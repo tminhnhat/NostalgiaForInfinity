@@ -133,6 +133,28 @@ def test_leveraged_etf_toggle_and_exit_engine():
     assert sl_reason is not None and "exit_tf_hard_sl" in sl_reason
 
 
+def test_tradfi_exit_config_override():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_exit_config": {"timestop_roe": -0.05}})
+    mon = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    trade = SimpleNamespace(
+        enter_tag="953_TF_SQZ_S",
+        leverage=6.0,
+        open_rate=45.0,
+        max_rate=45.4,
+        min_rate=44.95,
+        is_short=True,
+        open_date_utc=mon - timedelta(hours=9),
+    )
+    # Default 15m timestop_roe (-0.035) would close at -4.6%; the -0.05 override lets it breathe.
+    assert sig.check_tradfi_exit(
+        "CRCL/USDT:USDT", trade, mon, 45.35, -0.046, dp=None, timeframe="15m"
+    ) is not None
+    assert sig.check_tradfi_exit(
+        "CRCL/USDT:USDT", trade, mon, 45.35, -0.046, dp=None, timeframe="15m",
+        exit_cfg=sig.exit_cfg,
+    ) is None
+
+
 def test_tradfi_weekend_and_trading_hours_guards():
     sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
 

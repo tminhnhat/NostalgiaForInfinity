@@ -229,4 +229,5 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
             current_profit=current_profit,
             dp=self.dp,
             timeframe=self.timeframe,
+            exit_cfg=self.tradfi_signals.exit_cfg,
         )
