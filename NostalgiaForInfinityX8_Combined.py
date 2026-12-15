@@ -124,12 +124,15 @@ class NostalgiaForInfinityX8_Combined(NostalgiaForInfinityX8):
                     if "BTC" not in k[0]:
                         del self.dp._DataProvider__cached_pairs_backtesting[k]
 
-        import gc, ctypes
-        gc.collect()
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except Exception:
-            pass
+        self._gc_tick = getattr(self, "_gc_tick", 0) + 1
+        gc_interval = 10 if is_backtest else 25
+        if self._gc_tick % gc_interval == 0:
+            import gc, ctypes
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
 
         return df
 
@@ -188,13 +191,6 @@ class NostalgiaForInfinityX8_Combined(NostalgiaForInfinityX8):
                     df[c] = df[c].astype(np.int16)
                 else:
                     df[c] = df[c].astype(np.int32)
-
-        import gc, ctypes
-        gc.collect()
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except Exception:
-            pass
 
         return df
 
