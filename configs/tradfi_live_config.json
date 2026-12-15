@@ -32,7 +32,15 @@
     "957": false
   },
   "tradfi_exit_config": {
-    "timestop_roe": -0.05
+    "timestop_roe": -0.05,
+    "vwap_early_profit": 0.05,
+    "vwap_early_hours": 2.0
+  },
+  "tradfi_tag_stake_multipliers": {
+    "902_TF_ABS_L": 0.85,
+    "904_TF_NYO_L": 1.5,
+    "905_TF_PBK_L": 1.0,
+    "952_TF_DST_S": 1.35
   },
   "pairlists": [
     {
