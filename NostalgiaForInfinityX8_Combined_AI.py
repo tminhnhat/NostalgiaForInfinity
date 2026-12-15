@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_Combined_AI
-Version: v8.4 (Tag745_OrderBlock_Precision)
+Version: v8.5 (Sizing_Rebalance_v1)
 Mục tiêu: Tích hợp Enter Short Tag 745 (Bearish Order Block Rejection), đạt 100% Winrate (10/10 lệnh), Avg ROE +5.24%, Net Profit +3,124.21 USDT, Total WR 95.51%, Max DD 1.65%.
 Độc lập hoàn toàn với bản chuẩn NostalgiaForInfinityX8_Combined.py để dễ dàng chạy A/B Testing.
 """
@@ -112,7 +112,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
     def version(self) -> str:
         base_ver = super().version()
-        return f"{base_ver} + AI_Gatekeeper_v14.0_MM_SmartMoney"
+        return f"{base_ver} + AI_Gatekeeper_v14.1_MM_SmartMoney_SizingRebalance"
 
     def __init__(self, config: dict) -> None:
         # Tạm thời ẩn các key custom khỏi nfi_parameters để Nostalgia gốc không log warning không cần thiết
@@ -1922,9 +1922,9 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         if side in ("long", "buy"):
             if is_super_elite_long:
-                long_tier_mult = 1.45 if open_trades_count <= 4 else 1.32
+                long_tier_mult = 1.51 if open_trades_count <= 4 else 1.37
             elif is_elite_long:
-                long_tier_mult = 1.26 if open_trades_count <= 4 else 1.18
+                long_tier_mult = 1.32 if open_trades_count <= 4 else 1.24
             elif is_risky_long:
                 long_tier_mult = 0.70
 
@@ -1940,18 +1940,18 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         # Dynamic Margin Buffer & Disciplined Sizing Belts (Khống chế chặt chẽ quanh raw_proposed):
         if is_super_elite_long:
             if open_trades_count <= 4:
-                max_allowed_stake = 1.75 * raw_proposed
+                max_allowed_stake = 1.82 * raw_proposed
             elif open_trades_count <= 6:
-                max_allowed_stake = 1.55 * raw_proposed
+                max_allowed_stake = 1.61 * raw_proposed
             else:
-                max_allowed_stake = 1.35 * raw_proposed
+                max_allowed_stake = 1.40 * raw_proposed
         elif is_elite_long:
             if open_trades_count <= 4:
-                max_allowed_stake = 1.50 * raw_proposed
+                max_allowed_stake = 1.57 * raw_proposed
             elif open_trades_count <= 6:
-                max_allowed_stake = 1.38 * raw_proposed
+                max_allowed_stake = 1.45 * raw_proposed
             else:
-                max_allowed_stake = 1.18 * raw_proposed
+                max_allowed_stake = 1.24 * raw_proposed
         elif is_risky_long:
             max_allowed_stake = (0.85 * raw_proposed) if open_trades_count <= 6 else (0.75 * raw_proposed)
         else:

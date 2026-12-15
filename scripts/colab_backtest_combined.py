@@ -112,6 +112,38 @@ def ensure_deps() -> None:
         if rc != 0:
             sys.exit(rc)
 
+    try:
+        __import__("talib")
+        return
+    except ImportError:
+        pass
+
+    if not os.path.exists("/usr/lib/libta_lib.so.0"):
+        print("Installing TA-Lib C library from R2 cache...", flush=True)
+        tar_path = "/tmp/talib_c.tar.gz"
+        try:
+            s3 = get_r2_client()
+            s3.download_file(R2_BUCKET, "botx8_cache/talib_c.tar.gz", tar_path)
+            if run(f"tar -xzf {tar_path} -C /") != 0:
+                raise RuntimeError("extract talib_c.tar.gz failed")
+            run("ldconfig")
+        except Exception as e:
+            print(f"R2 TA-Lib cache unavailable ({e}); compiling from source...", flush=True)
+            install_cmd = (
+                "wget -q http://prdownloads.sourceforge.net/ta-lib/ta-lib-0.4.0-src.tar.gz && "
+                "tar -xzf ta-lib-0.4.0-src.tar.gz && cd ta-lib && "
+                "./configure --prefix=/usr >/dev/null 2>&1 && make -j$(nproc) >/dev/null 2>&1 && "
+                "make install >/dev/null 2>&1 && ldconfig && cd .. && "
+                "rm -rf ta-lib ta-lib-0.4.0-src.tar.gz"
+            )
+            if run(install_cmd) != 0:
+                sys.exit(1)
+
+    print("Installing TA-Lib Python package...", flush=True)
+    rc = run(f"{sys.executable} -m pip install -q TA-Lib")
+    if rc != 0:
+        sys.exit(rc)
+
 
 def _tar_upload(workdir: str, items: List[str], tar_path: str, r2_key: str) -> None:
     s3 = get_r2_client()
@@ -393,7 +425,7 @@ def main() -> None:
         return
 
     ensure_deps()
-    sync_bundles(args.workdir, force_code=args.force_code, force_data=args.force_data)
+    sync_bundles(args.workdir, force_code=(args.force_code or args.sync_code), force_data=args.force_data)
 
     patch_script = os.path.join(args.workdir, "scripts", "patch_offline_markets.py")
     if os.path.exists(patch_script):
