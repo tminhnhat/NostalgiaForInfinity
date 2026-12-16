@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_Combined_AI
-Version: v8.5 (Sizing_Rebalance_v1)
+Version: v8.6 (Sizing_Rebalance + ExactTagPrune)
 Mục tiêu: Tích hợp Enter Short Tag 745 (Bearish Order Block Rejection), đạt 100% Winrate (10/10 lệnh), Avg ROE +5.24%, Net Profit +3,124.21 USDT, Total WR 95.51%, Max DD 1.65%.
 Độc lập hoàn toàn với bản chuẩn NostalgiaForInfinityX8_Combined.py để dễ dàng chạy A/B Testing.
 """
@@ -70,6 +70,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         "605": False,  # Disabled: negative EV (-2.84 USDT in 365d botlive 200p baseline)
     }
 
+    exact_disabled_tags: set = {
+        "3 142",
+        "102",
+        "6 141",
+        "144",
+        "703 731 742",
+    }
+
     # Liquidity-Tiered Entry Tag Routing & Sizing (3 Tiers based on rolling 24h quote volume)
     enable_liquidity_tier_routing: bool = True
     tier1_min_vol_24h: float = 40_000_000.0
@@ -112,14 +120,14 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
     def version(self) -> str:
         base_ver = super().version()
-        return f"{base_ver} + AI_Gatekeeper_v14.1_MM_SmartMoney_SizingRebalance"
+        return f"{base_ver} + AI_Gatekeeper_v14.2_MM_SmartMoney_SizingExactPrune"
 
     def __init__(self, config: dict) -> None:
         # Tạm thời ẩn các key custom khỏi nfi_parameters để Nostalgia gốc không log warning không cần thiết
         nfi_params = config.get("nfi_parameters", {}) if isinstance(config, dict) else {}
         custom_keys = [
             "disabled_custom_short_tags", "custom_short_tag_params", "custom_short_signal_params",
-            "tag_toggles", "disabled_tags",
+            "tag_toggles", "disabled_tags", "exact_disabled_tags",
             "enable_mm_liquidity_signals", "mm_enable_long", "mm_enable_short",
             "mm_ai_long_threshold", "mm_ai_short_threshold", "mm_liquidity_toggles",
         ]
@@ -352,6 +360,18 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 sorted(self.disabled_single_tags),
                 sorted(self.disabled_combo_tags),
             )
+
+        exact_disabled = set(getattr(self, "exact_disabled_tags", set()) or set())
+        for src in (nfi_params, cfg):
+            if isinstance(src.get("exact_disabled_tags"), (list, set)):
+                exact_disabled.update(str(t) for t in src["exact_disabled_tags"])
+        self.exact_disabled_tags = exact_disabled
+        self._exact_disabled_norm = {
+            " ".join(sorted(t for t in str(tag).replace("_AI_PASS", "").split() if t))
+            for tag in exact_disabled
+        }
+        if self._exact_disabled_norm:
+            log.info("Exact disabled tags: %s", sorted(self._exact_disabled_norm))
 
     def _load_ai_model(self) -> None:
         """Nạp model học máy từ đĩa (Pickle / Joblib / ONNX)."""
@@ -1228,12 +1248,15 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         """Kiểm tra một chuỗi enter_tag có bị tắt hoàn toàn bởi tag_toggles hay không."""
         single_dis = getattr(self, "disabled_single_tags", set())
         combo_dis = getattr(self, "disabled_combo_tags", set())
-        if not single_dis and not combo_dis:
+        exact_dis = getattr(self, "_exact_disabled_norm", set())
+        if not single_dis and not combo_dis and not exact_dis:
             return False
         raw = str(tag_str or "").strip()
         if not raw:
             return False
         norm_clean = " ".join(sorted(t for t in raw.replace("_AI_PASS", "").split() if t))
+        if norm_clean in exact_dis:
+            return True
         if norm_clean in combo_dis:
             return True
         tokens = [t for t in raw.split() if t]
@@ -1244,7 +1267,8 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         """Lọc bật/tắt bất kỳ tag Long hoặc Short nào theo cấu hình tag_toggles."""
         single_dis = getattr(self, "disabled_single_tags", set())
         combo_dis = getattr(self, "disabled_combo_tags", set())
-        if (not single_dis and not combo_dis) or "enter_tag" not in df.columns:
+        exact_dis = getattr(self, "_exact_disabled_norm", set())
+        if (not single_dis and not combo_dis and not exact_dis) or "enter_tag" not in df.columns:
             return df
 
         for col in ("enter_long", "enter_short"):
@@ -1261,6 +1285,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                 if not raw:
                     continue
                 norm_clean = " ".join(sorted(t for t in raw.replace("_AI_PASS", "").split() if t))
+                if norm_clean in exact_dis:
+                    col_arr[idx] = 0
+                    tags_arr[idx] = ""
+                    changed = True
+                    continue
                 if norm_clean in combo_dis:
                     col_arr[idx] = 0
                     tags_arr[idx] = ""
