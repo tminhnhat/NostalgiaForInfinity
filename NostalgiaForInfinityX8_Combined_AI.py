@@ -1849,6 +1849,15 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                 pair, entry_tag, float(d_e200_guard) * 100.0, float(d_e50_guard) * 100.0,
                             )
                             return False
+                        if "64" in etag_tokens and float(d_e200_guard) >= 0.30:
+                            p_24h_ago = float(df_pair["close"].iloc[max(0, idx - 288)])
+                            ret24_guard = (last_close - p_24h_ago) / max(p_24h_ago, 1e-5)
+                            if ret24_guard <= 0.0:
+                                log.warning(
+                                    "Tag 64 Overextension Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% >= 30%% | ret24h=%.2f%% <= 0",
+                                    pair, entry_tag, float(d_e200_guard) * 100.0, ret24_guard * 100.0,
+                                )
+                                return False
             except Exception as e:
                 log.warning("Circuit Breaker evaluation error for %s: %s", pair, e)
 
