@@ -1821,6 +1821,34 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                     pair, entry_tag, float(d_e200) * 100.0, float(btc_rsi_1h),
                                 )
                                 return False
+
+                        etag_str_guard = str(entry_tag or "")
+                        d_e200_guard = last_row.get("ai_feat_pair_dist_ema200_1h", None)
+                        d_e50_guard = last_row.get("ai_feat_pair_dist_ema50_1h", None)
+                        if d_e200_guard is None or not np.isfinite(float(d_e200_guard)):
+                            e200_1h_guard = last_row.get("EMA_200_1h", None) or last_row.get("ema_200_1h", None)
+                            if e200_1h_guard is not None and float(e200_1h_guard) > 0:
+                                d_e200_guard = (last_close - float(e200_1h_guard)) / float(e200_1h_guard)
+                            else:
+                                d_e200_guard = 0.0
+                        if d_e50_guard is None or not np.isfinite(float(d_e50_guard)):
+                            e50_1h_guard = last_row.get("EMA_50_1h", None) or last_row.get("ema_50_1h", None)
+                            if e50_1h_guard is not None and float(e50_1h_guard) > 0:
+                                d_e50_guard = (last_close - float(e50_1h_guard)) / float(e50_1h_guard)
+                            else:
+                                d_e50_guard = 0.0
+                        if "41" in etag_tokens and float(d_e200_guard) <= -0.12 and float(d_e50_guard) <= -0.15:
+                            log.warning(
+                                "Tag 41 Regime Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% <= -12%% | dist_e50_1h=%.2f%% <= -15%%",
+                                pair, entry_tag, float(d_e200_guard) * 100.0, float(d_e50_guard) * 100.0,
+                            )
+                            return False
+                        if "801_MM_AI" in etag_str_guard and float(d_e200_guard) <= -0.04 and float(d_e50_guard) <= -0.05:
+                            log.warning(
+                                "Tag 801 Regime Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% <= -4%% | dist_e50_1h=%.2f%% <= -5%%",
+                                pair, entry_tag, float(d_e200_guard) * 100.0, float(d_e50_guard) * 100.0,
+                            )
+                            return False
             except Exception as e:
                 log.warning("Circuit Breaker evaluation error for %s: %s", pair, e)
 
