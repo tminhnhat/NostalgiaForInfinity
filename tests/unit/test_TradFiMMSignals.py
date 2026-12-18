@@ -329,3 +329,67 @@ def test_tradfi_new_entry_tags():
     out_957 = sig.populate_entry_trend(df_957, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
     assert out_957.at[idx, "enter_short"] == 1
     assert out_957.at[idx, "enter_tag"] == "957_TF_SWP24_S"
+
+
+def _prepare_902_903_fixture(pair: str, rsi_1h: float, in_us_session: int):
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
+    df = _make_ohlcv(360, base_price=150.0)
+    df = sig.populate_indicators(df, {"pair": pair}, dp=None, is_live_mode=False)
+    idx = df.index[-1]
+    df.at[idx, "volume"] = 1000.0
+    df.at[idx, "high"] = float(df.at[idx, "close"]) * 1.002
+    df.at[idx, "low"] = float(df.at[idx, "open"]) * 0.998
+    df.at[idx, "mm_prev_sw_low_12h"] = 0.0
+    df.at[idx, "tf_is_weekday"] = 1
+    df.at[idx, "tf_is_fri_close"] = 0
+    df.at[idx, "tf_is_us_open_drive"] = 0
+    df.at[idx, "tf_in_us_session"] = in_us_session
+    df.at[idx, "tf_hour_utc"] = 16
+    df.at[idx, "mm_empty_ratio_24h"] = 0.0
+    df.at[idx, "mm_quote_vol_24h"] = 1_000_000.0
+    df.at[idx, "mm_quote_vol_1h"] = 1_000_000.0
+    df.at[idx, "mm_vol_surge_3"] = 1.0
+    df.at[idx, "mm_atr_pct"] = 0.0025
+    df.at[idx, "mm_atr_regime"] = 1.0
+    df.at[idx, "mm_rsi_1h"] = rsi_1h
+    df.at[idx, "mm_dist_ema200_1h"] = 0.020
+    df.at[idx, "mm_ema50_slope_1h"] = 0.004
+    df.at[idx, "mm_vwap_z_4h"] = -1.0 if rsi_1h == 50.0 else -1.5
+    df.at[idx, "mm_bb_z_20"] = -2.0
+    df.at[idx, "mm_mfi_14"] = 25.0
+    df.at[idx, "mm_lower_wick_ratio"] = 0.5
+    df.at[idx, "mm_rsi_15m"] = 35.0
+    df.at[idx, "mm_rvol"] = 2.0
+    df.at[idx, "real_taker_buy_ratio"] = 0.6
+    df.at[idx, "mm_ret_5m"] = 0.001
+    return sig, df, idx
+
+
+def test_tradfi_902_903_rebound_guards():
+    # 902: rvol cap 8.0 and ret_5m cap 0.005
+    sig, df_902, idx = _prepare_902_903_fixture("AAPL/USDT:USDT", rsi_1h=50.0, in_us_session=1)
+    out_902 = sig.populate_entry_trend(df_902.copy(), {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_902.at[idx, "enter_tag"] == "902_TF_ABS_L"
+
+    df_902_hi_rvol = df_902.copy()
+    df_902_hi_rvol.at[idx, "mm_rvol"] = 9.0
+    out_hi_rvol = sig.populate_entry_trend(df_902_hi_rvol, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_hi_rvol.at[idx, "enter_tag"] != "902_TF_ABS_L"
+    assert int(out_hi_rvol.at[idx, "enter_long"]) == 0
+
+    df_902_hi_ret = df_902.copy()
+    df_902_hi_ret.at[idx, "mm_ret_5m"] = 0.006
+    out_hi_ret = sig.populate_entry_trend(df_902_hi_ret, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_hi_ret.at[idx, "enter_tag"] != "902_TF_ABS_L"
+    assert int(out_hi_ret.at[idx, "enter_long"]) == 0
+
+    # 903: ret_5m cap 0.005
+    sig903, df_903, idx9 = _prepare_902_903_fixture("AAPL/USDT:USDT", rsi_1h=60.0, in_us_session=0)
+    out_903 = sig903.populate_entry_trend(df_903.copy(), {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_903.at[idx9, "enter_tag"] == "903_TF_FLS_L"
+
+    df_903_hi_ret = df_903.copy()
+    df_903_hi_ret.at[idx9, "mm_ret_5m"] = 0.006
+    out_903_ret = sig903.populate_entry_trend(df_903_hi_ret, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out_903_ret.at[idx9, "enter_tag"] != "903_TF_FLS_L"
+    assert int(out_903_ret.at[idx9, "enter_long"]) == 0

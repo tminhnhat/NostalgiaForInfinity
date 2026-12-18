@@ -8,6 +8,7 @@
   "tradable_balance_ratio": 0.99,
   "dry_run_wallet": 200,
   "dry_run": true,
+  "enable_protections": true,
   "timeframe": "15m",
   "trading_mode": "futures",
   "margin_mode": "isolated",
@@ -26,6 +27,16 @@
     "952": true,
     "953": true,
     "954": true
+  },
+  "tradfi_exit_config": {
+    "timestop_roe": -0.05,
+    "vwap_early_profit": 0.05,
+    "vwap_early_hours": 2.0
+  },
+  "tradfi_tag_stake_multipliers": {
+    "902_TF_ABS_L": 0.85,
+    "905_TF_PBK_L": 1.0,
+    "952_TF_DST_S": 1.35
   },
   "pairlists": [
     {

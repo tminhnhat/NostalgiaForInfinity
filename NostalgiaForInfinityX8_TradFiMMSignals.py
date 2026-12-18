@@ -625,8 +625,10 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_mfi_14"] <= 32.0)
             & (df["mm_lower_wick_ratio"] >= 0.35)
             & (df["mm_rvol"] >= 1.5)
+            & (df["mm_rvol"] <= 8.0)
             & (df["real_taker_buy_ratio"] >= 0.55)
             & (df["mm_ret_5m"] > 0.0)
+            & (df["mm_ret_5m"] <= 0.005)
         )
 
         # 903_TF_FLS_L: Deep flush / bear-trap reclaim in strong 1h uptrend (symmetric to 953_TF_SQZ_S)
@@ -645,6 +647,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_rvol"] >= 1.35)
             & (df["real_taker_buy_ratio"] >= 0.55)
             & (df["mm_ret_5m"] > 0.0)
+            & (df["mm_ret_5m"] <= 0.005)
         )
 
         # 904_TF_NYO_L: Early cash-session reversal bounce in strong uptrend (avoids US open drive & late close)

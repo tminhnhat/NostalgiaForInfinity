@@ -35,6 +35,17 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
     use_exit_signal = True
     process_only_new_candles = True
 
+    protections = [
+        {
+            "method": "MaxDrawdown",
+            "lookback_period_candles": 192,
+            "trade_limit": 4,
+            "max_allowed_drawdown": 0.06,
+            "calculation_mode": "equity",
+            "stop_duration_candles": 48,
+        }
+    ]
+
     futures_mode_leverage: float = 6.0
 
     # Tag-tier stake multipliers (modeled after NostalgiaForInfinityX8 main strategy)

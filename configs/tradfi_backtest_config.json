@@ -8,6 +8,7 @@
   "tradable_balance_ratio": 0.99,
   "dry_run_wallet": 200,
   "dry_run": true,
+  "enable_protections": true,
   "timeframe": "15m",
   "trading_mode": "futures",
   "margin_mode": "isolated",
@@ -40,7 +41,6 @@
   },
   "tradfi_tag_stake_multipliers": {
     "902_TF_ABS_L": 0.85,
-    "904_TF_NYO_L": 1.5,
     "905_TF_PBK_L": 1.0,
     "952_TF_DST_S": 1.35
   },
