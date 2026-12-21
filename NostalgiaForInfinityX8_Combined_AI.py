@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_Combined_AI
-Version: v8.6 (Sizing_Rebalance + ExactTagPrune)
+Version: v8.7 (EntryLogicPOSRS_v1.0: tags 881/891, AI gates, 1x stake)
 Mục tiêu: Tích hợp Enter Short Tag 745 (Bearish Order Block Rejection), đạt 100% Winrate (10/10 lệnh), Avg ROE +5.24%, Net Profit +3,124.21 USDT, Total WR 95.51%, Max DD 1.65%.
 Độc lập hoàn toàn với bản chuẩn NostalgiaForInfinityX8_Combined.py để dễ dàng chạy A/B Testing.
 """
@@ -82,7 +82,13 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
     enable_liquidity_tier_routing: bool = True
     tier1_min_vol_24h: float = 40_000_000.0
     tier2_min_vol_24h: float = 12_000_000.0
-    tier2_blocked_tokens: set = {"42", "605", "852_MM_AI", "862_MM_SQZ_S", "814_MM_FLS_L", "864_MM_CAS_S", "803_MM_AI"}
+    tier2_blocked_tokens: set = {
+        "42", "605", "852_MM_AI", "862_MM_SQZ_S", "814_MM_FLS_L", "864_MM_CAS_S", "803_MM_AI",
+        "881_MM_POS_L", "882_MM_RS_L", "891_MM_POS_S", "892_MM_RS_S",
+    }
+    entrylogic_incubator_tags: set = {
+        "881_MM_POS_L", "882_MM_RS_L", "891_MM_POS_S", "892_MM_RS_S",
+    }
     tier3_sniper_long_tokens: set = {
         "1", "2", "5", "43", "61", "64", "65",
         "141", "142", "143", "144", "161", "162", "163", "173", "802_MM_AI",
@@ -120,7 +126,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
     def version(self) -> str:
         base_ver = super().version()
-        return f"{base_ver} + AI_Gatekeeper_v14.2_MM_SmartMoney_SizingExactPrune"
+        return f"{base_ver} + AI_Gatekeeper_v14.2_MM_SmartMoney_SizingExactPrune_EntryLogicPOSRS_v1.0"
 
     def __init__(self, config: dict) -> None:
         # Tạm thời ẩn các key custom khỏi nfi_parameters để Nostalgia gốc không log warning không cần thiết
@@ -145,6 +151,12 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
         # Cập nhật cấu hình bật/tắt tag từ config file (tương tự Nostalgia gốc)
         self.update_custom_signals_from_config(self.config)
+        self.entrylogic_stake_ratio: float = float(
+            (self.config or {}).get("entrylogic_stake_ratio", 1.0)
+        )
+        self.entrylogic_max_stake_ratio: float = float(
+            (self.config or {}).get("entrylogic_max_stake_ratio", 1.0)
+        )
 
         # Danh sách tag phê duyệt AI cần đăng ký vào NFIX8 subsystems
         # để order tracking, position sizing và exit engines nhận diện trơn tru
@@ -1741,6 +1753,22 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             log.info("Unified Tag Toggle blocked %s entry for %s (tag=%s)", side, pair, entry_tag)
             return False
 
+        etag_inc_tokens = set(str(entry_tag or "").split())
+        if etag_inc_tokens & getattr(self, "entrylogic_incubator_tags", set()) and Trade is not None:
+            open_trades_inc = Trade.get_open_trades()
+            if len(open_trades_inc) >= 5:
+                return False
+            same_side_inc = sum(
+                1 for t in open_trades_inc
+                if (
+                    (getattr(t, "is_short", False) and side in ("short", "sell"))
+                    or ((not getattr(t, "is_short", False)) and side in ("long", "buy"))
+                )
+                and (set(str(getattr(t, "enter_tag", "") or "").split()) & getattr(self, "entrylogic_incubator_tags", set()))
+            )
+            if same_side_inc >= 1:
+                return False
+
         if hasattr(self, "mm_liquidity") and self.mm_liquidity is not None:
             etag_str = str(entry_tag or "")
             guarded_sm_tags = ("813_MM_ABS_L", "864_MM_CAS_S", "814_MM_FLS_L", "862_MM_SQZ_S")
@@ -1988,6 +2016,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         elite_long_tags = {"1", "2", "43", "61", "62", "64", "65", "141", "142", "161", "163", "171", "173"}
         risky_long_tags = {"3", "4", "6", "42", "44", "45", "46", "101", "120", "144", "145"}
         etag_tokens = set(str(entry_tag or "").split())
+        is_entrylogic_incubator = bool(etag_tokens & getattr(self, "entrylogic_incubator_tags", set()))
         is_super_elite_long = side in ("long", "buy") and bool(etag_tokens & super_elite_long)
         is_elite_long = side in ("long", "buy") and bool(etag_tokens & elite_long_tags)
         is_risky_long = side in ("long", "buy") and bool(etag_tokens & risky_long_tags) and not is_elite_long
@@ -2029,6 +2058,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         else:
             max_allowed_stake = (1.25 * raw_proposed) if open_trades_count <= 6 else (1.05 * raw_proposed)
 
+        if side in ("long", "buy") and is_entrylogic_incubator:
+            base_stake = 0.40 * raw_proposed
+            target_stake = base_stake * vol_mult * ai_mult
+            max_allowed_stake = 0.45 * raw_proposed
+
         # Phân tầng trần cho vị thế Short:
         if side in ("short", "sell"):
             etag = str(entry_tag or "")
@@ -2044,7 +2078,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             is_tier2 = any(t in etag for t in tier2_ai_tags) and ("_AI_PASS" in etag or "AI_PASS" in etag)
 
             # Tầng 3: Incubator cho các Tag mới phát triển (744, 746)
-            is_incubator = ("744" in etag or "746" in etag) and not is_tier1
+            is_incubator = (("744" in etag or "746" in etag) or is_entrylogic_incubator) and not is_tier1
 
             if is_incubator:
                 base_stake = 0.40 * raw_proposed
@@ -2099,6 +2133,11 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
             )
             sm_cap_mult = 0.70 if (same_tag_open >= 1 or open_trades_count >= 5) else 0.85
             max_allowed_stake = min(max_allowed_stake, sm_cap_mult * raw_proposed)
+
+        if is_entrylogic_incubator:
+            base_stake = float(self.entrylogic_stake_ratio) * raw_proposed
+            target_stake = base_stake * vol_mult * ai_mult
+            max_allowed_stake = float(self.entrylogic_max_stake_ratio) * raw_proposed
 
         # Liquidity-Tiered Sizing Multiplier (Tier 1: 1.0x, Tier 2: 0.90x, Tier 3: 0.70x)
         if getattr(self, "enable_liquidity_tier_routing", True) and last_c is not None:

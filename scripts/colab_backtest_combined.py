@@ -470,7 +470,10 @@ def main() -> None:
             f"DD {metrics['max_dd_pct']}%",
             flush=True,
         )
-        for tag in ("801_MM_AI", "802_MM_AI", "803_MM_AI", "813_MM_ABS_L", "872_MM_BLOWOFF_S"):
+        for tag in (
+            "801_MM_AI", "802_MM_AI", "803_MM_AI", "813_MM_ABS_L", "872_MM_BLOWOFF_S",
+            "881_MM_POS_L", "882_MM_RS_L", "891_MM_POS_S", "892_MM_RS_S",
+        ):
             m = metrics["by_tag"].get(tag)
             if m:
                 print(f"TAG {tag}: {m['trades']} trades | {m['wins']}W | PnL {m['pnl']:+.3f}", flush=True)
