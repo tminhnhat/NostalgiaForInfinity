@@ -393,3 +393,134 @@ def test_tradfi_902_903_rebound_guards():
     out_903_ret = sig903.populate_entry_trend(df_903_hi_ret, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
     assert out_903_ret.at[idx9, "enter_tag"] != "903_TF_FLS_L"
     assert int(out_903_ret.at[idx9, "enter_long"]) == 0
+
+
+def test_tradfi_live_snapshot_lightweight_and_extra():
+    from BinanceMMDataProvider import BinanceMMDataProvider
+
+    rows = [[0, 0, 0, 0, 0, 100000.0, 0, 100000.0, 100.0, 0, 60000.0, 0] for _ in range(64)]
+    calls = []
+
+    def fake_get_json(path, params, timeout=4.0):
+        calls.append(path)
+        if path == "/fapi/v1/klines":
+            return rows
+        return None
+
+    provider = BinanceMMDataProvider(ttl_sec=0)
+    provider._get_json = fake_get_json
+    snap = provider.fetch_live_snapshot("AAPL/USDT:USDT", include_extra=False)
+    assert calls == ["/fapi/v1/klines"]
+    assert abs(snap["real_taker_buy_ratio"] - 0.6) < 1e-6
+    assert np.isnan(snap["funding_rate"])
+
+    calls.clear()
+    provider_extra = BinanceMMDataProvider(ttl_sec=0)
+    provider_extra._get_json = fake_get_json
+    provider_extra.fetch_live_snapshot("AAPL/USDT:USDT", include_extra=True)
+    assert len(calls) == 7
+    assert "/fapi/v1/fundingRate" in calls
+    assert "/futures/data/topLongShortPositionRatio" in calls
+
+
+def test_tradfi_configs_enable_protections():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "configs/tradfi_live_config.json",
+        "configs/tradfi_dryrun_config.json",
+        "configs/tradfi_backtest_config.json",
+        "configs/tradfi_backtest_fixed_stake_config.json",
+    ):
+        cfg = json.loads((root / rel).read_text(encoding="utf-8"))
+        assert cfg.get("enable_protections") is True
+
+
+def test_tradfi_15m_indicator_path():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
+    df = _make_ohlcv(360, base_price=150.0)
+    out = sig.populate_indicators(
+        df, {"pair": "AAPL/USDT:USDT"}, dp=None, is_live_mode=False, timeframe="15m"
+    )
+    assert "mm_rsi_15m" in out.columns
+    assert out["mm_rsi_15m"].notna().all()
+
+
+def test_tradfi_exit_profiles_and_mfe_toggle():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({
+        "tradfi_exit_config": {"mfe_protect_enable": 1.0},
+        "tradfi_exit_profiles": {
+            "954_TF_GAP_S": {"mfe_protect_enable": 0.0},
+            "trend": {"vwap_early_profit": 0.07},
+        },
+    })
+    cfg_954 = sig.get_exit_cfg_for_tag("954_TF_GAP_S")
+    assert cfg_954["mfe_protect_enable"] == 0.0
+    cfg_904 = sig.get_exit_cfg_for_tag("904_TF_NYO_L")
+    assert cfg_904["mfe_protect_enable"] == 1.0
+    assert cfg_904["vwap_early_profit"] == 0.07
+    cfg_951 = sig.get_exit_cfg_for_tag("951_TF_SFP_S")
+    assert cfg_951["mfe_protect_enable"] == 1.0
+    assert "vwap_early_profit" not in cfg_951
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    trade = SimpleNamespace(
+        enter_tag="954_TF_GAP_S",
+        leverage=6.0,
+        open_rate=100.0,
+        max_rate=102.0,
+        min_rate=99.5,
+        is_short=False,
+        open_date_utc=now - timedelta(hours=1),
+    )
+    reason_on = sig.check_tradfi_exit(
+        "XAU/USDT:USDT", trade, now, 100.5, 0.02, dp=None, exit_cfg=sig.exit_cfg
+    )
+    assert reason_on is not None and "mfe_protect" in reason_on
+    reason_off = sig.check_tradfi_exit(
+        "XAU/USDT:USDT", trade, now, 100.5, 0.02, dp=None, exit_cfg=cfg_954
+    )
+    assert reason_off is None
+
+
+def test_tradfi_904_bounds_guard():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_use_ai_gatekeeper": False})
+    df = _make_ohlcv(360, base_price=150.0)
+    df = sig.populate_indicators(
+        df, {"pair": "AAPL/USDT:USDT"}, dp=None, is_live_mode=False, timeframe="15m"
+    )
+    idx = df.index[-1]
+    df.at[idx, "volume"] = 1000.0
+    df.at[idx, "high"] = float(df.at[idx, "close"]) * 1.002
+    df.at[idx, "low"] = float(df.at[idx, "open"]) * 0.998
+    df.at[idx, "tf_is_weekday"] = 1
+    df.at[idx, "tf_is_fri_close"] = 0
+    df.at[idx, "tf_is_us_open_drive"] = 0
+    df.at[idx, "tf_in_us_session"] = 1
+    df.at[idx, "tf_hour_utc"] = 16
+    df.at[idx, "mm_empty_ratio_24h"] = 0.0
+    df.at[idx, "mm_quote_vol_24h"] = 1_000_000.0
+    df.at[idx, "mm_quote_vol_1h"] = 1_000_000.0
+    df.at[idx, "mm_vol_surge_3"] = 1.0
+    df.at[idx, "mm_atr_pct"] = 0.0025
+    df.at[idx, "mm_atr_regime"] = 1.0
+    df.at[idx, "mm_ema50_slope_1h"] = 0.004
+    df.at[idx, "mm_dist_ema200_1h"] = 0.020
+    df.at[idx, "mm_rsi_1h"] = 60.0
+    df.at[idx, "mm_vwap_z_4h"] = -1.0
+    df.at[idx, "mm_bb_z_20"] = -1.5
+    df.at[idx, "mm_lower_wick_ratio"] = 0.4
+    df.at[idx, "mm_rvol"] = 1.5
+    df.at[idx, "real_taker_buy_ratio"] = 0.6
+    df.at[idx, "mm_ret_5m"] = 0.002
+    out = sig.populate_entry_trend(df.copy(), {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+    assert out.at[idx, "enter_tag"] == "904_TF_NYO_L"
+
+    for field, value in (("mm_rsi_1h", 75.0), ("mm_vwap_z_4h", -2.0), ("mm_ret_5m", 0.006)):
+        bad = df.copy()
+        bad.at[idx, field] = value
+        out_bad = sig.populate_entry_trend(bad, {"pair": "AAPL/USDT:USDT"}, is_live_mode=False)
+        assert out_bad.at[idx, "enter_tag"] != "904_TF_NYO_L"
+        assert int(out_bad.at[idx, "enter_long"]) == 0

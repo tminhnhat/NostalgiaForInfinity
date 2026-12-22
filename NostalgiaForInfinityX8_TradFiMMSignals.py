@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_TradFiMMSignals
+Version: v1.7.0 (904 bounds guard, exit profiles, lightweight live snapshot, AI gate decoupling)
 Market-Maker (Nhà cái) / Capital-Flow (Dòng tiền) / Liquidity (Thanh khoản)
 Signal & Exit Engine dedicated to Binance TradFi Perpetuals (TRADIFI_PERPETUAL + RWA).
 
@@ -164,6 +165,32 @@ CORRELATION_CLUSTERS: Dict[str, Set[str]] = {
     "SP500": {"SPY", "SPXL"},
 }
 
+TRADFI_EXIT_CFG_KEYS = (
+    "hard_sl",
+    "timestop_hours",
+    "timestop_roe",
+    "max_hours",
+    "vwap_early_profit",
+    "vwap_early_hours",
+    "vwap_target_roe",
+    "vwap_late_roe",
+    "vwap_late_hours",
+    "mfe_protect_enable",
+    "mfe_protect_mfe",
+    "mfe_protect_hi",
+    "mfe_protect_lo",
+)
+
+TRADFI_MEANREV_TAGS: Set[str] = {
+    "901_TF_SFP_L", "902_TF_ABS_L", "951_TF_SFP_S", "952_TF_DST_S",
+    "953_TF_SQZ_S", "954_TF_GAP_S", "907_TF_COM_L",
+}
+
+TRADFI_TREND_TAGS: Set[str] = {
+    "903_TF_FLS_L", "904_TF_NYO_L", "905_TF_PBK_L",
+    "955_TF_PBK_S", "956_TF_DIV_S", "957_TF_SWP24_S",
+}
+
 
 def extract_base_symbol(pair: str) -> str:
     """Extract base ticker from Freqtrade pair, e.g. 'XAU/USDT:USDT' -> 'XAU'."""
@@ -248,19 +275,78 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         self.data_provider = BinanceMMDataProvider()
 
         exit_cfg = self.config.get("tradfi_exit_config", nfi_params.get("tradfi_exit_config", {}))
-        if not isinstance(exit_cfg, dict):
-            exit_cfg = {}
-        self.exit_cfg: Dict[str, float] = {}
-        for _key in ("hard_sl", "timestop_hours", "timestop_roe", "max_hours", "vwap_early_profit", "vwap_early_hours"):
-            _val = exit_cfg.get(_key)
-            if _val is not None:
-                self.exit_cfg[_key] = float(_val)
+        self.exit_cfg: Dict[str, float] = self._parse_exit_cfg(exit_cfg)
+        profiles = self.config.get(
+            "tradfi_exit_profiles", nfi_params.get("tradfi_exit_profiles", {})
+        )
+        self.exit_profiles: Dict[str, dict] = profiles if isinstance(profiles, dict) else {}
 
         self.use_ai_gatekeeper: bool = bool(
             self.config.get("tradfi_use_ai_gatekeeper", nfi_params.get("tradfi_use_ai_gatekeeper", False))
         )
-        self.long_ai = self._load_model("user_data/models/tradfi_long_gatekeeper_v1.pkl")
-        self.short_ai = self._load_model("user_data/models/tradfi_short_gatekeeper_v1.pkl")
+        self.use_legacy_ai_conditions: bool = bool(
+            self.config.get(
+                "tradfi_use_legacy_ai_conditions",
+                nfi_params.get("tradfi_use_legacy_ai_conditions", False),
+            )
+        )
+        self.long_ai_path: str = str(
+            self.config.get(
+                "tradfi_long_ai_model",
+                nfi_params.get("tradfi_long_ai_model", "user_data/models/tradfi_long_gatekeeper_v1.pkl"),
+            )
+        )
+        self.short_ai_path: str = str(
+            self.config.get(
+                "tradfi_short_ai_model",
+                nfi_params.get("tradfi_short_ai_model", "user_data/models/tradfi_short_gatekeeper_v1.pkl"),
+            )
+        )
+        raw_ai_th = self.config.get("tradfi_ai_thresholds", nfi_params.get("tradfi_ai_thresholds", {}))
+        self.ai_thresholds: Dict[str, Dict[int, float]] = {"long": {}, "short": {}}
+        if isinstance(raw_ai_th, dict):
+            if "long" in raw_ai_th or "short" in raw_ai_th:
+                for side in ("long", "short"):
+                    src = raw_ai_th.get(side)
+                    if isinstance(src, dict):
+                        self.ai_thresholds[side] = {int(k): float(v) for k, v in src.items()}
+            else:
+                parsed = {int(k): float(v) for k, v in raw_ai_th.items()}
+                self.ai_thresholds["long"] = dict(parsed)
+                self.ai_thresholds["short"] = dict(parsed)
+        self.long_ai = self._load_model(self.long_ai_path)
+        self.short_ai = self._load_model(self.short_ai_path)
+
+    @staticmethod
+    def _parse_exit_cfg(raw: Optional[dict]) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        if not isinstance(raw, dict):
+            return out
+        for _key in TRADFI_EXIT_CFG_KEYS:
+            _val = raw.get(_key)
+            if _val is not None:
+                try:
+                    out[_key] = float(_val)
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    def get_exit_cfg_for_tag(self, entry_tag: Optional[str]) -> Dict[str, float]:
+        cfg = dict(self.exit_cfg)
+        if not isinstance(self.exit_profiles, dict) or not self.exit_profiles:
+            return cfg
+        tag_str = str(entry_tag or "")
+        tokens = set(tag_str.split())
+        if tokens & TRADFI_MEANREV_TAGS and isinstance(self.exit_profiles.get("meanrev"), dict):
+            cfg.update(self._parse_exit_cfg(self.exit_profiles["meanrev"]))
+        if tokens & TRADFI_TREND_TAGS and isinstance(self.exit_profiles.get("trend"), dict):
+            cfg.update(self._parse_exit_cfg(self.exit_profiles["trend"]))
+        for key, prof in self.exit_profiles.items():
+            if key in ("meanrev", "trend") or not isinstance(prof, dict):
+                continue
+            if key in tokens or key in tag_str:
+                cfg.update(self._parse_exit_cfg(prof))
+        return cfg
 
     @staticmethod
     def _load_model(path_str: str) -> Optional[dict]:
@@ -392,10 +478,13 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         orig_dt = pd.to_datetime(df["date"], utc=True).astype("datetime64[ns, UTC]")
         d_idx = pd.DataFrame({"close": df["close"].to_numpy()}, index=orig_dt)
 
-        df15 = d_idx["close"].resample("15min").last().dropna().to_frame("close")
-        df15["mm_rsi_15m"] = ta.RSI(df15, timeperiod=14).shift(1)
-        df15 = df15[["mm_rsi_15m"]].reset_index().rename(columns={"date": "_dt", "index": "_dt"})
-        df15["_dt"] = pd.to_datetime(df15["_dt"], utc=True).astype("datetime64[ns, UTC]")
+        if timeframe == "15m":
+            df["mm_rsi_15m"] = ta.RSI(df, timeperiod=14).shift(1).fillna(50.0).astype(np.float32)
+        else:
+            df15 = d_idx["close"].resample("15min").last().dropna().to_frame("close")
+            df15["mm_rsi_15m"] = ta.RSI(df15, timeperiod=14).shift(1)
+            df15 = df15[["mm_rsi_15m"]].reset_index().rename(columns={"date": "_dt", "index": "_dt"})
+            df15["_dt"] = pd.to_datetime(df15["_dt"], utc=True).astype("datetime64[ns, UTC]")
 
         df1h = d_idx["close"].resample("1h").last().dropna().to_frame("close")
         df1h["mm_rsi_1h"] = ta.RSI(df1h, timeperiod=14).shift(1)
@@ -407,9 +496,10 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         df1h["_dt"] = pd.to_datetime(df1h["_dt"], utc=True).astype("datetime64[ns, UTC]")
 
         tmp = pd.DataFrame({"_dt": orig_dt})
-        m15 = pd.merge_asof(tmp, df15, on="_dt", direction="backward")
+        if timeframe != "15m":
+            m15 = pd.merge_asof(tmp, df15, on="_dt", direction="backward")
+            df["mm_rsi_15m"] = m15["mm_rsi_15m"].fillna(50.0).to_numpy(dtype=np.float32)
         m1h = pd.merge_asof(tmp, df1h, on="_dt", direction="backward")
-        df["mm_rsi_15m"] = m15["mm_rsi_15m"].fillna(50.0).to_numpy(dtype=np.float32)
         df["mm_rsi_1h"] = m1h["mm_rsi_1h"].fillna(50.0).to_numpy(dtype=np.float32)
         e200_arr = m1h["mm_ema200_1h"].to_numpy(dtype=np.float64)
         df["mm_dist_ema200_1h"] = np.where(
@@ -471,7 +561,9 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
 
     def _apply_live_snapshot(self, df: DataFrame, pair: str) -> None:
         last_idx = df.index[-1]
-        snap = self.data_provider.fetch_live_snapshot(pair, float(df.at[last_idx, "mm_quote_vol_1h"]))
+        snap = self.data_provider.fetch_live_snapshot(
+            pair, float(df.at[last_idx, "mm_quote_vol_1h"]), include_extra=False
+        )
         for k, v in snap.items():
             if k in df.columns and not np.isnan(v):
                 df.at[last_idx, k] = np.float32(v)
@@ -537,7 +629,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         fund_reset = (df["funding_rate_z"] <= -1.0) | (df["funding_rate"] <= -0.0001) | (df["funding_rate"] == 0.0)
         whale_ok = df["whale_vs_retail_div"].isna() | (df["whale_vs_retail_div"] > 0.10)
 
-        if self.use_ai_gatekeeper:
+        if self.use_ai_gatekeeper and self.use_legacy_ai_conditions:
             c901 = (
                 pre
                 & self.tag_toggles.get("901", True)
@@ -659,12 +751,15 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_ema50_slope_1h"] >= 0.003)
             & (df["mm_dist_ema200_1h"] >= 0.015)
             & (df["mm_rsi_1h"] >= 52.0)
+            & (df["mm_rsi_1h"] <= 70.0)
+            & (df["mm_vwap_z_4h"] >= -1.6)
             & (df["mm_vwap_z_4h"] <= -0.8)
             & (df["mm_bb_z_20"] <= -1.2)
             & (df["mm_lower_wick_ratio"] >= 0.30)
             & (df["mm_rvol"] >= 1.3)
             & (df["real_taker_buy_ratio"] >= 0.54)
             & (df["mm_ret_5m"] > 0.0)
+            & (df["mm_ret_5m"] <= 0.005)
         )
 
         # 905_TF_PBK_L (V2): Early cash-session 1h uptrend pullback to 4h VWAP with wick & CVD confirmation
@@ -741,7 +836,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         sweep_high = (df["high"] > df["mm_prev_sw_high_12h"]) & (df["close"] < df["mm_prev_sw_high_12h"])
         crowd_fund = (df["funding_rate_z"] >= 2.0) & (df["funding_rate"] >= 0.00015)
 
-        if self.use_ai_gatekeeper:
+        if self.use_ai_gatekeeper and self.use_legacy_ai_conditions:
             c951 = (
                 pre
                 & self.tag_toggles.get("951", True)
@@ -952,12 +1047,26 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             if len(l_cand) > 0 and self.use_ai_gatekeeper and self.long_ai is not None:
                 setup_arr = np.where(
                     c901.loc[l_cand], 0.0,
-                    np.where(c902.loc[l_cand], 1.0, np.where(c903.loc[l_cand], 2.0, 3.0)),
+                    np.where(
+                        c902.loc[l_cand], 1.0,
+                        np.where(
+                            c903.loc[l_cand], 2.0,
+                            np.where(
+                                c904.loc[l_cand], 3.0,
+                                np.where(
+                                    c905.loc[l_cand], 4.0,
+                                    np.where(c906.loc[l_cand], 5.0, 6.0),
+                                ),
+                            ),
+                        ),
+                    ),
                 ).astype(np.float32)
                 df.loc[l_cand, "mm_setup_type"] = setup_arr
                 feats = self.long_ai["features"]
                 probs = self.long_ai["model"].predict_proba(df.loc[l_cand, feats])[:, 1]
-                th_map = dict(self.long_ai.get("thresholds", {0: 0.65, 1: 0.65, 2: 0.65, 3: 0.65}))
+                th_map = {i: 0.65 for i in range(7)}
+                th_map.update({int(k): float(v) for k, v in (self.long_ai.get("thresholds", {}) or {}).items()})
+                th_map.update(self.ai_thresholds["long"])
                 req_th = np.array([th_map.get(int(s), 0.65) for s in setup_arr], dtype=np.float32)
                 l_cand = l_cand[probs >= req_th]
 
@@ -994,12 +1103,26 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             if len(s_cand) > 0 and self.use_ai_gatekeeper and self.short_ai is not None:
                 setup_arr = np.where(
                     c951.loc[s_cand], 0.0,
-                    np.where(c952.loc[s_cand], 1.0, np.where(c953.loc[s_cand], 2.0, 3.0)),
+                    np.where(
+                        c952.loc[s_cand], 1.0,
+                        np.where(
+                            c953.loc[s_cand], 2.0,
+                            np.where(
+                                c954.loc[s_cand], 3.0,
+                                np.where(
+                                    c955.loc[s_cand], 4.0,
+                                    np.where(c956.loc[s_cand], 5.0, 6.0),
+                                ),
+                            ),
+                        ),
+                    ),
                 ).astype(np.float32)
                 df.loc[s_cand, "mm_setup_type"] = setup_arr
                 feats = self.short_ai["features"]
                 probs = self.short_ai["model"].predict_proba(df.loc[s_cand, feats])[:, 1]
-                th_map = dict(self.short_ai.get("thresholds", {0: 0.65, 1: 0.65, 2: 0.65, 3: 0.65}))
+                th_map = {i: 0.65 for i in range(7)}
+                th_map.update({int(k): float(v) for k, v in (self.short_ai.get("thresholds", {}) or {}).items()})
+                th_map.update(self.ai_thresholds["short"])
                 req_th = np.array([th_map.get(int(s), 0.65) for s in setup_arr], dtype=np.float32)
                 s_cand = s_cand[probs >= req_th]
 
@@ -1083,8 +1206,12 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             return f"exit_tf_trail_t2 ( {orig_tag})"
         if mfe_roe >= 0.090 and current_profit <= 0.068 and current_profit >= 0.052:
             return f"exit_tf_trail_t1 ( {orig_tag})"
-        if mfe_roe >= 0.075 and current_profit <= 0.025 and current_profit >= 0.015:
-            return f"exit_tf_mfe_protect ( {orig_tag})"
+        if float(cfg.get("mfe_protect_enable", 1.0)) != 0.0:
+            mp_mfe = float(cfg.get("mfe_protect_mfe", 0.075))
+            mp_hi = float(cfg.get("mfe_protect_hi", 0.025))
+            mp_lo = float(cfg.get("mfe_protect_lo", 0.015))
+            if mfe_roe >= mp_mfe and current_profit <= mp_hi and current_profit >= mp_lo:
+                return f"exit_tf_mfe_protect ( {orig_tag})"
 
         # VWAP 4h mean-reversion take-profit once ROE >= 6.0% (or >= 4.0% after 4h)
         early_vwap = (
@@ -1092,9 +1219,12 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             and current_profit >= float(vwap_early_profit)
             and dur_hours >= float(vwap_early_hours)
         )
+        vwap_target = float(cfg.get("vwap_target_roe", 0.060))
+        vwap_late = float(cfg.get("vwap_late_roe", 0.040))
+        vwap_late_hours = float(cfg.get("vwap_late_hours", 4.0))
         if (
-            current_profit >= 0.060
-            or (current_profit >= 0.040 and dur_hours >= 4.0)
+            current_profit >= vwap_target
+            or (current_profit >= vwap_late and dur_hours >= vwap_late_hours)
             or early_vwap
         ) and dp is not None:
             df_pair, _ = dp.get_analyzed_dataframe(pair, timeframe)

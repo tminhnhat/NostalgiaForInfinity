@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_TradFi_Standalone
-Independent Standalone Strategy running ONLY the 8 Binance TradFi Market-Maker /
+Version: v1.7.0 (EntryLogic 904 guard, exit profiles 954/904, live protections & latency fixes)
+Independent Standalone Strategy running ONLY the Binance TradFi Market-Maker /
 Capital-Flow / Liquidity tags:
-  - Long:  901_TF_SFP_L, 902_TF_ABS_L, 903_TF_FLS_L, 904_TF_NYO_L
+  - Long:  901_TF_SFP_L, 902_TF_ABS_L, 903_TF_FLS_L, 904_TF_NYO_L, 905_TF_PBK_L
   - Short: 951_TF_SFP_S, 952_TF_DST_S, 953_TF_SQZ_S, 954_TF_GAP_S
 Leverage: 6.0x (with cluster anti-correlation and leveraged-ETF stake scaling).
 """
@@ -29,6 +30,9 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
     timeframe = "15m"
     can_short = True
     startup_candle_count = 960
+
+    def version(self) -> str:
+        return "v1.7.0_TradFi_EntryLogic_ExitProfiles"
 
     stoploss = -0.25
     minimal_roi = {"0": 10.0}
@@ -75,6 +79,7 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
         fixed_val = (config or {}).get("tradfi_fixed_stake_amount")
         self.fixed_stake_amount: Optional[float] = float(fixed_val) if fixed_val is not None else None
         self.tag_stake_overrides: dict = dict((config or {}).get("tradfi_tag_stake_multipliers") or {})
+        self.max_same_side_trades: int = int((config or {}).get("tradfi_max_same_side_trades", 6) or 6)
 
     def _resolve_tag_stake_multiplier(self, entry_tag: Optional[str]) -> float:
         """Resolve stake multiplier from entry tags using main-style tier matching."""
@@ -165,7 +170,7 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
                 t for t in open_trades
                 if (t.is_short and side == "short") or ((not t.is_short) and side == "long")
             ]
-            if len(same_side) >= 6:
+            if len(same_side) >= self.max_same_side_trades:
                 return False
             new_cluster = get_correlation_cluster(pair)
             if new_cluster is not None:
@@ -240,5 +245,5 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
             current_profit=current_profit,
             dp=self.dp,
             timeframe=self.timeframe,
-            exit_cfg=self.tradfi_signals.exit_cfg,
+            exit_cfg=self.tradfi_signals.get_exit_cfg_for_tag(getattr(trade, "enter_tag", "")),
         )

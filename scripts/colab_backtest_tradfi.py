@@ -128,6 +128,7 @@ def upload_code_bundle(workdir: str) -> None:
         "NostalgiaForInfinityX8_TradFiMMSignals.py",
         "NostalgiaForInfinityX8_TradFi_Standalone.py",
         "configs/tradfi_backtest_config.json",
+        "configs/tradfi_backtest_fixed_stake_config.json",
         "scripts/colab_backtest_tradfi.py",
         "scripts/patch_offline_markets.py",
         "user_data/markets_binance_futures.pkl.gz",
@@ -191,17 +192,48 @@ def parse_latest_backtest_metrics(workdir: str, min_mtime: float) -> Optional[di
     s = data["strategy"]["NostalgiaForInfinityX8_TradFi_Standalone"]
     by_tag: Dict[str, dict] = defaultdict(lambda: {"trades": 0, "wins": 0, "pnl": 0.0})
     by_exit: Dict[str, dict] = defaultdict(lambda: {"trades": 0, "wins": 0, "pnl": 0.0})
+    by_asset_class: Dict[str, dict] = defaultdict(lambda: {"trades": 0, "wins": 0, "pnl": 0.0})
+    by_session: Dict[str, dict] = defaultdict(lambda: {"trades": 0, "wins": 0, "pnl": 0.0})
+    try:
+        sys.path.insert(0, workdir)
+        from NostalgiaForInfinityX8_TradFiMMSignals import classify_tradfi_asset
+    except Exception:
+        def classify_tradfi_asset(pair: str) -> str:
+            return "UNKNOWN"
+
+    def _session_bucket(ts: str) -> str:
+        try:
+            from datetime import datetime as _dt
+            dt = _dt.fromisoformat(str(ts).replace(" ", "T").replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            h, m, dow = dt.hour, dt.minute, dt.weekday()
+        except Exception:
+            return "UNKNOWN"
+        if dow >= 5:
+            return "WEEKEND"
+        if (h == 13 and m >= 30) or (h == 14 and m < 30):
+            return "US_OPEN"
+        if 0 <= h <= 7:
+            return "ASIA"
+        if 13 <= h <= 20:
+            return "US"
+        return "OFF_HOURS"
+
+    def _bump(bucket: Dict[str, dict], key: str, p: float, w: int) -> None:
+        bucket[key]["trades"] += 1
+        bucket[key]["wins"] += w
+        bucket[key]["pnl"] += p
+
     for t in s.get("trades", []):
         p = float(t["profit_abs"])
         w = 1 if p > 0 else 0
         tg = t.get("enter_tag", "unknown")
         er = t.get("exit_reason", "unknown").split(" ")[0]
-        by_tag[tg]["trades"] += 1
-        by_tag[tg]["wins"] += w
-        by_tag[tg]["pnl"] += p
-        by_exit[er]["trades"] += 1
-        by_exit[er]["wins"] += w
-        by_exit[er]["pnl"] += p
+        _bump(by_tag, tg, p, w)
+        _bump(by_exit, er, p, w)
+        _bump(by_asset_class, classify_tradfi_asset(t.get("pair", "")), p, w)
+        _bump(by_session, _session_bucket(t.get("open_date", "")), p, w)
 
     return {
         "zip_file": zpath.name,
@@ -217,6 +249,8 @@ def parse_latest_backtest_metrics(workdir: str, min_mtime: float) -> Optional[di
         "calmar": round(float(s.get("calmar", 0.0)), 2),
         "by_tag": {k: {"trades": v["trades"], "wins": v["wins"], "pnl": round(v["pnl"], 3)} for k, v in sorted(by_tag.items())},
         "by_exit": {k: {"trades": v["trades"], "wins": v["wins"], "pnl": round(v["pnl"], 3)} for k, v in sorted(by_exit.items())},
+        "by_asset_class": {k: {"trades": v["trades"], "wins": v["wins"], "pnl": round(v["pnl"], 3)} for k, v in sorted(by_asset_class.items())},
+        "by_session": {k: {"trades": v["trades"], "wins": v["wins"], "pnl": round(v["pnl"], 3)} for k, v in sorted(by_session.items())},
     }
 
 
@@ -376,6 +410,9 @@ def main() -> None:
                 f"PnL {m['profit_abs']:+.3f} ({m['profit_pct']:+.2f}%) | DD {m['max_dd_pct']}% | Sharpe {m['sharpe']}",
                 flush=True,
             )
+            print(f"BY_TAG [{lbl}]: {m.get('by_tag', {})}", flush=True)
+            print(f"BY_ASSET_CLASS [{lbl}]: {m.get('by_asset_class', {})}", flush=True)
+            print(f"BY_SESSION [{lbl}]: {m.get('by_session', {})}", flush=True)
 
     if not args.skip_r2_upload:
         upload_backtest_artifacts_to_r2(

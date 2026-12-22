@@ -39,6 +39,14 @@
     "vwap_early_profit": 0.05,
     "vwap_early_hours": 2.0
   },
+  "tradfi_exit_profiles": {
+    "954_TF_GAP_S": {
+      "mfe_protect_enable": 0.0
+    },
+    "904_TF_NYO_L": {
+      "mfe_protect_enable": 0.0
+    }
+  },
   "tradfi_tag_stake_multipliers": {
     "902_TF_ABS_L": 0.85,
     "905_TF_PBK_L": 1.0,

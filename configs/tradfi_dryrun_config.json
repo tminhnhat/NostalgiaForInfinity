@@ -7,6 +7,7 @@
   "tradable_balance_ratio": 0.99,
   "dry_run_wallet": 200,
   "dry_run": true,
+  "enable_protections": true,
   "timeframe": "15m",
   "trading_mode": "futures",
   "margin_mode": "isolated",
@@ -36,6 +37,14 @@
     "timestop_roe": -0.05,
     "vwap_early_profit": 0.05,
     "vwap_early_hours": 2.0
+  },
+  "tradfi_exit_profiles": {
+    "954_TF_GAP_S": {
+      "mfe_protect_enable": 0.0
+    },
+    "904_TF_NYO_L": {
+      "mfe_protect_enable": 0.0
+    }
   },
   "tradfi_tag_stake_multipliers": {
     "902_TF_ABS_L": 0.85,

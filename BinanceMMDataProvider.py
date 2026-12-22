@@ -119,7 +119,9 @@ class BinanceMMDataProvider:
             return None
         return None
 
-    def fetch_live_snapshot(self, pair: str, qvol_1h: float = 1.0) -> Dict[str, float]:
+    def fetch_live_snapshot(
+        self, pair: str, qvol_1h: float = 1.0, include_extra: bool = True
+    ) -> Dict[str, float]:
         sym = pair_to_binance_symbol(pair)
         now = time.time()
         cached = self._live_cache.get(sym)
@@ -164,6 +166,10 @@ class BinanceMMDataProvider:
                         snap["real_cvd_div_long"] = float((cur_cvd48 - prev_low) / (qvol_ma_48 * 48.0))
                     if not np.isnan(prev_high):
                         snap["real_cvd_div_short"] = float((prev_high - cur_cvd48) / (qvol_ma_48 * 48.0))
+
+        if not include_extra:
+            self._live_cache[sym] = (now, snap)
+            return snap
 
         # 2. Funding rate history (last 30 settlements for funding_rate_z)
         fr = self._get_json("/fapi/v1/fundingRate", {"symbol": sym, "limit": 30})
