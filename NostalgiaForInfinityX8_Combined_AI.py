@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_Combined_AI
-Version: v8.7 (EntryLogicPOSRS_v1.0: tags 881/891, AI gates, 1x stake)
+Version: v8.8 (EntryLogicPOSRS_v1.1: tags 881/882/891/892, AI gates, 1x stake)
 Mục tiêu: Tích hợp Enter Short Tag 745 (Bearish Order Block Rejection), đạt 100% Winrate (10/10 lệnh), Avg ROE +5.24%, Net Profit +3,124.21 USDT, Total WR 95.51%, Max DD 1.65%.
 Độc lập hoàn toàn với bản chuẩn NostalgiaForInfinityX8_Combined.py để dễ dàng chạy A/B Testing.
 """
@@ -126,7 +126,7 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
 
     def version(self) -> str:
         base_ver = super().version()
-        return f"{base_ver} + AI_Gatekeeper_v14.2_MM_SmartMoney_SizingExactPrune_EntryLogicPOSRS_v1.0"
+        return f"{base_ver} + AI_Gatekeeper_v14.2_MM_SmartMoney_SizingExactPrune_EntryLogicPOSRS_v1.1"
 
     def __init__(self, config: dict) -> None:
         # Tạm thời ẩn các key custom khỏi nfi_parameters để Nostalgia gốc không log warning không cần thiết

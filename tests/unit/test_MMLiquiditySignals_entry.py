@@ -22,7 +22,8 @@ def _df(overrides=None):
         "whale_vs_retail_div": 0.8,
         "mm_cmf_20": 0.2,
         "real_cvd_12_norm": 0.0,
-        "mm_absorption": 1.0,
+        "mm_absorption": 2.0,
+        "mm_rsi_1h": 50.0,
         "btc_ret_15m": 0.0,
         "btc_ret_1h": 0.0,
         "btc_rsi_5m": 50.0,
@@ -36,6 +37,8 @@ def _df(overrides=None):
         "mm_upper_wick_ratio": 0.4,
         "real_taker_buy_ratio": 0.6,
         "mm_ret_5m": 0.001,
+        "mm_ret_1h": 0.0,
+        "funding_rate_z": 0.0,
         "mm_rel_btc_15m": 0.0,
         "mm_rel_btc_1h": 0.0,
         "mm_ret_24h": 0.0,
@@ -135,13 +138,25 @@ def test_rs_continuation_long_short():
         "mm_vwap_z_4h": 0.2,
         "mm_rsi_15m": 50.0,
         "mm_ret_5m": 0.002,
-        "real_taker_buy_ratio": 0.6,
+        "real_taker_buy_ratio": 0.62,
         "btc_ret_1h": 0.0,
-        "btc_rsi_5m": 55.0,
+        "btc_rsi_5m": 50.0,
+        "real_cvd_12_norm": 0.15,
+        "mm_cmf_20": 0.15,
+        "mm_close_pos_24h": 0.7,
+        "mm_absorption": 2.0,
+        "whale_vs_retail_div": 0.0,
+        "top_pos_ls_chg_1h": 0.02,
+        "metrics_taker_ls": 1.6,
     })
     c882, c892 = NostalgiaForInfinityX8_MMLiquiditySignals.compute_rs_continuation_candidates(df_l, {"882": True})
     assert bool(c882.iloc[0])
     assert not bool(c892.iloc[0])
+
+    df_l_bad_flow = df_l.copy()
+    df_l_bad_flow["real_cvd_12_norm"] = 0.05
+    c882_bad, _ = NostalgiaForInfinityX8_MMLiquiditySignals.compute_rs_continuation_candidates(df_l_bad_flow, {"882": True})
+    assert not bool(c882_bad.iloc[0])
 
     c882_off, _ = NostalgiaForInfinityX8_MMLiquiditySignals.compute_rs_continuation_candidates(df_l, {})
     assert not bool(c882_off.iloc[0])
@@ -154,13 +169,22 @@ def test_rs_continuation_long_short():
         "mm_ema50_slope_1h": -0.003,
         "mm_vwap_z_4h": 0.0,
         "mm_rsi_15m": 50.0,
-        "mm_ret_5m": -0.002,
+        "mm_ret_5m": -0.010,
+        "mm_ret_1h": -0.010,
         "real_taker_buy_ratio": 0.4,
         "btc_ret_1h": 0.0,
-        "btc_rsi_5m": 55.0,
+        "btc_ret_15m": -0.001,
+        "btc_rsi_5m": 50.0,
+        "mm_cmf_20": -0.1,
+        "real_cvd_12_norm": -0.05,
     })
     _, c892 = NostalgiaForInfinityX8_MMLiquiditySignals.compute_rs_continuation_candidates(df_s, {"892": True})
     assert bool(c892.iloc[0])
+
+    df_s_bad_btc = df_s.copy()
+    df_s_bad_btc["btc_ret_15m"] = 0.0
+    _, c892_bad = NostalgiaForInfinityX8_MMLiquiditySignals.compute_rs_continuation_candidates(df_s_bad_btc, {"892": True})
+    assert not bool(c892_bad.iloc[0])
 
 
 def test_entrylogic_exit_branch():
@@ -194,12 +218,12 @@ def test_entrylogic_exit_branch():
     assert reason_ts is not None and "exit_mm_entrylogic_timestop_18h" in reason_ts
 
 
-def test_entrylogic_tag_lists_and_toggles_default_off():
+def test_entrylogic_tag_lists_and_toggles():
     sig = NostalgiaForInfinityX8_MMLiquiditySignals({})
     assert sig.tag_toggles.get("881") is True
-    assert sig.tag_toggles.get("882") is False
+    assert sig.tag_toggles.get("882") is True
     assert sig.tag_toggles.get("891") is True
-    assert sig.tag_toggles.get("892") is False
+    assert sig.tag_toggles.get("892") is True
     assert "881_MM_POS_L" in sig.mm_long_tags
     assert "882_MM_RS_L" in sig.mm_long_tags
     assert "891_MM_POS_S" in sig.mm_short_tags

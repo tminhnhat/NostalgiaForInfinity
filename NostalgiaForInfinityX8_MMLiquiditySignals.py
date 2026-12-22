@@ -84,9 +84,9 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
             "871": False,  # Disabled: -462.3$ in 365d A/B (5m bull-trap noise at 6x)
             "872": False,  # Disabled: best A/B still -2.37 USDT after guards/exit tuning
             "881": True,
-            "882": False,
+            "882": True,
             "891": True,
-            "892": False,
+            "892": True,
         }
         overrides = self.config.get("mm_liquidity_toggles", nfi_params.get("mm_liquidity_toggles", {}))
         if isinstance(overrides, dict):
@@ -606,49 +606,86 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
     @staticmethod
     def compute_rs_continuation_candidates(df: DataFrame, toggles: Optional[Dict[str, bool]] = None) -> tuple:
         toggles = toggles or {}
-        has_liq = (df["volume"] > 0) & (df["mm_quote_vol_1h"] >= 400_000.0)
+        has_liq = (df["volume"] > 0) & (df["mm_quote_vol_1h"] >= 750_000.0)
         base = (
             has_liq
-            & (df["mm_atr_pct"] >= 0.0025)
-            & (df["mm_atr_pct"] <= 0.012)
-            & (df["mm_atr_regime"] <= 2.0)
-            & (df["mm_rvol"] >= 1.2)
+            & (df["mm_atr_pct"] >= 0.0028)
+            & (df["mm_atr_pct"] <= 0.010)
+            & (df["mm_atr_regime"] <= 1.8)
+            & (df["mm_rvol"] >= 1.4)
+            & (df["mm_rvol"] <= 6.0)
+        )
+        has_pos = (
+            df["top_pos_ls"].notna()
+            & df["retail_ls"].notna()
+            & df["top_pos_ls_chg_1h"].notna()
+            & df["metrics_taker_ls"].notna()
         )
         c882 = (
             base
             & toggles.get("882", False)
             & (df["mm_rel_btc_15m"] >= 0.004)
-            & (df["mm_rel_btc_1h"] >= 0.010)
-            & (df["mm_ret_24h"] >= -0.06)
-            & (df["mm_ret_24h"] <= 0.20)
+            & (df["mm_rel_btc_1h"] >= 0.008)
+            & (df["mm_ret_24h"] >= -0.04)
+            & (df["mm_ret_24h"] <= 0.18)
             & (df["mm_dist_ema200_1h"] >= 0.005)
-            & (df["mm_ema50_slope_1h"] >= 0.0015)
+            & (df["mm_ema50_slope_1h"] >= 0.002)
+            & (df["mm_rsi_1h"] >= 45.0)
+            & (df["mm_rsi_1h"] <= 70.0)
             & (df["mm_vwap_z_4h"] >= -0.6)
             & (df["mm_vwap_z_4h"] <= 1.5)
             & (df["mm_rsi_15m"] >= 35.0)
             & (df["mm_rsi_15m"] <= 65.0)
             & (df["mm_ret_5m"] > 0.0)
-            & (df["real_taker_buy_ratio"] >= 0.55)
-            & (df["btc_ret_1h"] >= -0.012)
-            & (df["btc_rsi_5m"] >= 40.0)
+            & (df["mm_close_pos_24h"] >= 0.45)
+            & (df["mm_cmf_20"] >= 0.08)
+            & (df["mm_cmf_20"] <= 0.1933)
+            & (df["real_taker_buy_ratio"] >= 0.58)
+            & (df["real_cvd_12_norm"] >= 0.1339)
+            & (df["mm_absorption"] >= 1.8)
+            & (df["btc_ret_1h"] >= -0.008)
+            & (df["btc_rsi_5m"] >= 45.0)
+            & (df["btc_rsi_5m"] <= 58.0)
+            & (
+                (
+                    has_pos
+                    & (df["whale_vs_retail_div"] <= 0.12)
+                    & (df["top_pos_ls_chg_1h"] >= 0.004)
+                    & (df["metrics_taker_ls"] >= 1.35)
+                )
+                | (
+                    (df["real_cvd_12_norm"] >= 0.08)
+                    & (df["mm_absorption"] >= 1.8)
+                    & (df["real_taker_buy_ratio"] >= 0.60)
+                )
+            )
         )
         c892 = (
             base
             & toggles.get("892", False)
             & (df["mm_rel_btc_15m"] <= -0.004)
             & (df["mm_rel_btc_1h"] <= -0.010)
-            & (df["mm_ret_24h"] >= -0.20)
-            & (df["mm_ret_24h"] <= 0.06)
-            & (df["mm_dist_ema200_1h"] <= -0.005)
-            & (df["mm_ema50_slope_1h"] <= -0.0015)
-            & (df["mm_vwap_z_4h"] >= -1.5)
+            & (df["mm_ret_24h"] >= -0.15)
+            & (df["mm_ret_24h"] <= 0.03)
+            & (df["mm_dist_ema200_1h"] <= -0.007)
+            & (df["mm_ema50_slope_1h"] <= -0.0025)
+            & (df["mm_rsi_1h"] >= 45.0)
+            & (df["mm_rsi_1h"] <= 58.0)
+            & (df["mm_vwap_z_4h"] >= -0.9)
             & (df["mm_vwap_z_4h"] <= 0.6)
             & (df["mm_rsi_15m"] >= 35.0)
             & (df["mm_rsi_15m"] <= 65.0)
-            & (df["mm_ret_5m"] < 0.0)
-            & (df["real_taker_buy_ratio"] <= 0.45)
-            & (df["btc_ret_1h"] <= 0.012)
-            & (df["btc_rsi_5m"] <= 70.0)
+            & (df["mm_ret_5m"] <= -0.006)
+            & (df["mm_ret_1h"] >= -0.019)
+            & (df["btc_ret_15m"] <= -0.00015)
+            & (df["funding_rate_z"] >= -0.625)
+            & (df["mm_cmf_20"] <= -0.02)
+            & (df["real_taker_buy_ratio"] <= 0.46)
+            & (df["real_cvd_12_norm"] <= -0.01)
+            & (df["mm_absorption"] >= 1.2)
+            & (df["btc_ret_1h"] <= 0.005)
+            & (df["btc_rsi_5m"] >= 42.0)
+            & (df["btc_rsi_5m"] <= 58.0)
         )
         return c882, c892
 
@@ -1272,11 +1309,19 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
             no_fire = (df["enter_long"] == 0) & (df["enter_short"] == 0)
             c882 = c882 & no_fire
-            if self.enable_mm_long and c882.any():
+            if self.enable_mm_long and c882.any() and self.long_ai is not None:
+                cand_idx = df.index[c882]
+                feats = self.long_ai["features"]
+                probs = self.long_ai["model"].predict_proba(df.loc[cand_idx, feats])[:, 1]
+                passed_mask = probs >= 0.75
+                passed_idx = cand_idx[passed_mask]
+                if len(passed_idx) > 0:
+                    df.loc[passed_idx, "mm_ai_prob"] = probs[passed_mask].astype(np.float32)
+                    df.loc[passed_idx, "mm_ai_req_th"] = np.float32(0.75)
                 last_pos = -1000
-                for idx in df.index[c882]:
+                for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
-                    if pos - last_pos < 24:
+                    if pos - last_pos < 48:
                         continue
                     last_pos = pos
                     df.at[idx, "enter_long"] = 1
@@ -1307,11 +1352,22 @@ class NostalgiaForInfinityX8_MMLiquiditySignals:
 
             no_fire = (df["enter_long"] == 0) & (df["enter_short"] == 0)
             c892 = c892 & no_fire
-            if self.enable_mm_short and c892.any():
+            if self.enable_mm_short and c892.any() and self.short_ai_v4 is not None:
+                cand_idx = df.index[c892]
+                if "mm_setup_type" not in df.columns:
+                    df["mm_setup_type"] = np.float32(0.0)
+                df.loc[cand_idx, "mm_setup_type"] = np.float32(0.0)
+                feats = self.short_ai_v4["features"]
+                probs = self.short_ai_v4["model"].predict_proba(df.loc[cand_idx, feats])[:, 1]
+                passed_mask = probs >= 0.75
+                passed_idx = cand_idx[passed_mask]
+                if len(passed_idx) > 0:
+                    df.loc[passed_idx, "mm_ai_prob"] = probs[passed_mask].astype(np.float32)
+                    df.loc[passed_idx, "mm_ai_req_th"] = np.float32(0.75)
                 last_pos = -1000
-                for idx in df.index[c892]:
+                for idx in passed_idx:
                     pos = int(df.index.get_loc(idx))
-                    if pos - last_pos < 24:
+                    if pos - last_pos < 36:
                         continue
                     last_pos = pos
                     df.at[idx, "enter_short"] = 1
