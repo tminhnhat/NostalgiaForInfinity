@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_TradFiMMSignals
-Version: v1.7.0 (904 bounds guard, exit profiles, lightweight live snapshot, AI gate decoupling)
+Version: v1.8.0 (commodity hour guard, 953 ret24 guard, same-side cap config, exit profiles)
 Market-Maker (Nhà cái) / Capital-Flow (Dòng tiền) / Liquidity (Thanh khoản)
 Signal & Exit Engine dedicated to Binance TradFi Perpetuals (TRADIFI_PERPETUAL + RWA).
 
@@ -280,6 +280,19 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             "tradfi_exit_profiles", nfi_params.get("tradfi_exit_profiles", {})
         )
         self.exit_profiles: Dict[str, dict] = profiles if isinstance(profiles, dict) else {}
+
+        self.commodity_max_hour: int = int(
+            self.config.get(
+                "tradfi_commodity_max_hour",
+                nfi_params.get("tradfi_commodity_max_hour", 24),
+            ) or 24
+        )
+        _ret24_953 = self.config.get(
+            "tradfi_953_max_ret24", nfi_params.get("tradfi_953_max_ret24")
+        )
+        self.ret_953_max_ret24: Optional[float] = (
+            float(_ret24_953) if _ret24_953 is not None else None
+        )
 
         self.use_ai_gatekeeper: bool = bool(
             self.config.get("tradfi_use_ai_gatekeeper", nfi_params.get("tradfi_use_ai_gatekeeper", False))
@@ -579,12 +592,13 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["mm_vol_surge_3"] >= 0.35)
         )
 
-    @staticmethod
-    def _compute_session_entry_guard(df: DataFrame, asset_class: str) -> pd.Series:
-        """Block new entries on weekends and late Friday before US market close."""
+    def _compute_session_entry_guard(self, df: DataFrame, asset_class: str) -> pd.Series:
+        """Block new entries on weekends, late Friday and late-session commodities."""
         guard = df["tf_is_weekday"] == 1
         if asset_class in ("US_EQUITY", "LEVERAGED_ETF", "CRYPTO_PROXY"):
             guard = guard & (df["tf_is_fri_close"] == 0)
+        if asset_class == "COMMODITY" and self.commodity_max_hour < 24:
+            guard = guard & (df["tf_hour_utc"] < self.commodity_max_hour)
         return guard
 
     @staticmethod
@@ -927,6 +941,11 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
         )
 
         # 953_TF_SQZ_S: Downtrend dead-cat bounce fade into resistance
+        ret24_953_ok = (
+            df["mm_ret_24h"] <= self.ret_953_max_ret24
+            if self.ret_953_max_ret24 is not None
+            else (df["tf_is_weekday"] == df["tf_is_weekday"])
+        )
         c953 = (
             pre
             & self.tag_toggles.get("953", True)
@@ -941,6 +960,7 @@ class NostalgiaForInfinityX8_TradFiMMSignals:
             & (df["real_cvd_12_norm"] < -0.015)
             & (df["real_taker_buy_ratio"] <= 0.44)
             & (df["mm_ret_5m"] < 0.0)
+            & ret24_953_ok
         )
 
         # 954_TF_GAP_S: Off-hours retail premium fade back to VWAP (avoid Monday reopen macro gap)

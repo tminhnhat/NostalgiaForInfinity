@@ -381,5 +381,8 @@
     "enabled": false,
     "token": "",
     "chat_id": ""
-  }
+  },
+  "tradfi_commodity_max_hour": 13,
+  "tradfi_953_max_ret24": 0.001,
+  "tradfi_max_same_side_trades": 2
 }

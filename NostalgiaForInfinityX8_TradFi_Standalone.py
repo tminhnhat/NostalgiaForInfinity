@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 NostalgiaForInfinityX8_TradFi_Standalone
-Version: v1.7.0 (EntryLogic 904 guard, exit profiles 954/904, live protections & latency fixes)
+Version: v1.8.0 (commodity hour guard, 953 ret24 guard, same-side cap 2, exit profiles 954/904)
 Independent Standalone Strategy running ONLY the Binance TradFi Market-Maker /
 Capital-Flow / Liquidity tags:
   - Long:  901_TF_SFP_L, 902_TF_ABS_L, 903_TF_FLS_L, 904_TF_NYO_L, 905_TF_PBK_L
@@ -32,7 +32,7 @@ class NostalgiaForInfinityX8_TradFi_Standalone(IStrategy):
     startup_candle_count = 960
 
     def version(self) -> str:
-        return "v1.7.0_TradFi_EntryLogic_ExitProfiles"
+        return "v1.8.0_TradFi_CommodityHour_953Ret24_SameSide2"
 
     stoploss = -0.25
     minimal_roi = {"0": 10.0}

@@ -436,6 +436,9 @@ def test_tradfi_configs_enable_protections():
     ):
         cfg = json.loads((root / rel).read_text(encoding="utf-8"))
         assert cfg.get("enable_protections") is True
+        assert cfg.get("tradfi_commodity_max_hour") == 13
+        assert cfg.get("tradfi_953_max_ret24") == 0.001
+        assert cfg.get("tradfi_max_same_side_trades") == 2
 
 
 def test_tradfi_15m_indicator_path():
@@ -483,6 +486,64 @@ def test_tradfi_exit_profiles_and_mfe_toggle():
         "XAU/USDT:USDT", trade, now, 100.5, 0.02, dp=None, exit_cfg=cfg_954
     )
     assert reason_off is None
+
+
+def test_tradfi_v18_commodity_hour_and_953_ret24():
+    sig = NostalgiaForInfinityX8_TradFiMMSignals({"tradfi_commodity_max_hour": 13})
+    df_g = pd.DataFrame({
+        "tf_is_weekday": [1, 1, 1],
+        "tf_is_fri_close": [0, 0, 0],
+        "tf_hour_utc": [10, 13, 23],
+    })
+    guard = sig._compute_session_entry_guard(df_g, "COMMODITY")
+    assert guard.tolist() == [True, False, False]
+    sig_off = NostalgiaForInfinityX8_TradFiMMSignals({})
+    assert sig_off._compute_session_entry_guard(df_g, "COMMODITY").tolist() == [True, True, True]
+
+    s = NostalgiaForInfinityX8_TradFiMMSignals({
+        "tradfi_use_ai_gatekeeper": False,
+        "tradfi_953_max_ret24": 0.001,
+        "mm_tradfi_toggles": {
+            "951": False, "952": False, "953": True, "954": False,
+            "955": False, "956": False, "957": False,
+        },
+    })
+    d = _make_ohlcv(360, base_price=150.0)
+    d = s.populate_indicators(d, {"pair": "NVDA/USDT:USDT"}, dp=None, is_live_mode=False, timeframe="15m")
+    idx = d.index[-1]
+    d.at[idx, "volume"] = 1000.0
+    d.at[idx, "high"] = float(d.at[idx, "close"]) * 1.002
+    d.at[idx, "low"] = float(d.at[idx, "open"]) * 0.998
+    d.at[idx, "tf_is_weekday"] = 1
+    d.at[idx, "tf_is_fri_close"] = 0
+    d.at[idx, "tf_is_us_open_drive"] = 0
+    d.at[idx, "tf_is_mon_reopen"] = 0
+    d.at[idx, "tf_hour_utc"] = 10
+    d.at[idx, "mm_empty_ratio_24h"] = 0.0
+    d.at[idx, "mm_quote_vol_24h"] = 1_000_000.0
+    d.at[idx, "mm_quote_vol_1h"] = 1_000_000.0
+    d.at[idx, "mm_vol_surge_3"] = 1.0
+    d.at[idx, "mm_atr_pct"] = 0.0025
+    d.at[idx, "mm_atr_regime"] = 1.0
+    d.at[idx, "mm_ema50_slope_1h"] = -0.002
+    d.at[idx, "mm_dist_ema200_1h"] = -0.010
+    d.at[idx, "mm_rsi_1h"] = 45.0
+    d.at[idx, "mm_vwap_z_4h"] = 1.8
+    d.at[idx, "mm_bb_z_20"] = 1.7
+    d.at[idx, "mm_mfi_14"] = 50.0
+    d.at[idx, "mm_rsi_15m"] = 68.0
+    d.at[idx, "mm_upper_wick_ratio"] = 0.45
+    d.at[idx, "mm_rvol"] = 2.0
+    d.at[idx, "real_cvd_12_norm"] = -0.05
+    d.at[idx, "real_taker_buy_ratio"] = 0.40
+    d.at[idx, "mm_ret_5m"] = -0.002
+    d.at[idx, "mm_ret_24h"] = -0.02
+    out = s.populate_entry_trend(d.copy(), {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
+    assert out.at[idx, "enter_tag"] == "953_TF_SQZ_S"
+    d2 = d.copy()
+    d2.at[idx, "mm_ret_24h"] = 0.01
+    out2 = s.populate_entry_trend(d2, {"pair": "NVDA/USDT:USDT"}, is_live_mode=False)
+    assert out2.at[idx, "enter_tag"] != "953_TF_SQZ_S"
 
 
 def test_tradfi_904_bounds_guard():
