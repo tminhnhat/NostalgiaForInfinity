@@ -1877,9 +1877,10 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                 pair, entry_tag, float(d_e200_guard) * 100.0, float(d_e50_guard) * 100.0,
                             )
                             return False
-                        if "64" in etag_tokens:
+                        if "64" in etag_tokens or "65" in etag_tokens:
                             p_24h_ago = float(df_pair["close"].iloc[max(0, idx - 288)])
                             ret24_guard = (last_close - p_24h_ago) / max(p_24h_ago, 1e-5)
+                        if "64" in etag_tokens:
                             if float(d_e200_guard) >= 0.30 and ret24_guard <= 0.0:
                                 log.warning(
                                     "Tag 64 Overextension Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% >= 30%% | ret24h=%.2f%% <= 0",
@@ -1890,6 +1891,20 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                 log.warning(
                                     "Tag 64 Extreme Overextension Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% >= 45%% | vol_ratio=%.2f >= 0.5",
                                     pair, entry_tag, float(d_e200_guard) * 100.0, vol_ratio,
+                                )
+                                return False
+                        if "65" in etag_tokens:
+                            atr_norm_guard = float(last_row.get("ai_feat_atr_norm", 0.0) or 0.0)
+                            if float(d_e50_guard) >= 0.25 and atr_norm_guard >= 0.03:
+                                log.warning(
+                                    "Tag 65 Blowoff Guard: Blocked %s (%s) | dist_e50_1h=%.2f%% >= 25%% | atr_norm=%.2f%% >= 3%%",
+                                    pair, entry_tag, float(d_e50_guard) * 100.0, atr_norm_guard * 100.0,
+                                )
+                                return False
+                            if float(d_e200_guard) >= 0.45 and ret24_guard <= 0.20:
+                                log.warning(
+                                    "Tag 65 Momentum Cooloff Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% >= 45%% | ret24h=%.2f%% <= 20%%",
+                                    pair, entry_tag, float(d_e200_guard) * 100.0, ret24_guard * 100.0,
                                 )
                                 return False
             except Exception as e:
