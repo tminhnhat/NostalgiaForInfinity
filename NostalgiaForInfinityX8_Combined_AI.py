@@ -1907,6 +1907,13 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
                                     pair, entry_tag, float(d_e200_guard) * 100.0, ret24_guard * 100.0,
                                 )
                                 return False
+                        if "62" in etag_tokens:
+                            if -0.21 <= float(d_e200_guard) <= -0.14 and 1.2 <= vol_ratio <= 2.6:
+                                log.warning(
+                                    "Tag 62 Breakdown Guard: Blocked %s (%s) | dist_e200_1h=%.2f%% in [-21%%, -14%%] | vol_ratio=%.2f in [1.2, 2.6]",
+                                    pair, entry_tag, float(d_e200_guard) * 100.0, vol_ratio,
+                                )
+                                return False
             except Exception as e:
                 log.warning("Circuit Breaker evaluation error for %s: %s", pair, e)
 
