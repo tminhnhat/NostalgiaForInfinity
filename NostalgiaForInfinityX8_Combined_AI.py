@@ -76,6 +76,8 @@ class NostalgiaForInfinityX8_Combined_AI(NostalgiaForInfinityX8_Combined):
         "6 141",
         "144",
         "703 731 742",
+        "45",
+        "852_MM_AI",
     }
 
     # Liquidity-Tiered Entry Tag Routing & Sizing (3 Tiers based on rolling 24h quote volume)
