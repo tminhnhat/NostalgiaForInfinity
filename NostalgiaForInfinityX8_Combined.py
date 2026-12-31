@@ -121,7 +121,7 @@ class NostalgiaForInfinityX8_Combined(NostalgiaForInfinityX8):
             is_backtest = getattr(self.dp, "runmode", None) and self.dp.runmode.value in ("backtest", "hyperopt")
             if is_backtest and hasattr(self.dp, "_DataProvider__cached_pairs_backtesting"):
                 for k in list(self.dp._DataProvider__cached_pairs_backtesting.keys()):
-                    if "BTC" not in k[0]:
+                    if not k or "BTC" not in str(k[0]):
                         del self.dp._DataProvider__cached_pairs_backtesting[k]
 
         self._gc_tick = getattr(self, "_gc_tick", 0) + 1
