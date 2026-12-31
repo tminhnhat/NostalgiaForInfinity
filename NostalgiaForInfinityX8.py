@@ -5,8 +5,10 @@ import rapidjson
 import numpy as np
 import talib.abstract as ta
 import pandas as pd
+from freqtrade.exchange import amount_to_contract_precision
 from freqtrade.strategy.interface import IStrategy
 from freqtrade.strategy import merge_informative_pair
+from freqtrade.util import FtPrecise
 from pandas import DataFrame, Series
 from functools import reduce
 from freqtrade.persistence import Trade, Order
@@ -69,7 +71,7 @@ warnings.simplefilter(action="ignore", category=pd.errors.PerformanceWarning)
 class NostalgiaForInfinityX8(IStrategy):
   INTERFACE_VERSION = 3
   def version(self) -> str:
-    return "v18.1.78"
+    return "v18.1.118"
 
   stoploss = -0.99
 
@@ -1180,6 +1182,7 @@ class NostalgiaForInfinityX8(IStrategy):
 
   hold_trades_cache = None
   target_profit_cache = None
+  _rearmed_grind_trades = None
   #############################################################
   #
   #
@@ -1870,16 +1873,116 @@ class NostalgiaForInfinityX8(IStrategy):
     bound = self.bad_trade_controller_capitulation_add_gate_mfi_14_4h
     return (mfi_14_4h > 100.0 - bound) if is_short else (mfi_14_4h < bound)
 
-  @staticmethod
-  def _grind_first_reduction(trade: Trade, quantity: float, rate: float, min_stake: float) -> float:
+  def _grind_first_reduction(self, trade: Trade, quantity: float, rate: float, min_stake: float) -> float:
     # There is no separate core. Either retire the named lots in full or keep their IDs open.
-    if abs(trade.amount - quantity) <= trade.amount * 1e-12:
+    if trade.trading_mode != "futures" and abs(trade.amount - quantity) <= trade.amount * 1e-12:
       return trade.stake_amount
     remaining = trade.amount - quantity
-    if min(quantity, remaining) * rate / trade.leverage < min_stake:
+    if remaining != 0.0 and min(quantity, remaining) * rate / trade.leverage < min_stake:
       return 0.0
-    # The bot truncates the converted quantity to a contract step. Avoid losing a step to float roundoff.
-    return float(np.nextafter(trade.stake_amount * (quantity / trade.amount), np.inf))
+    stake = trade.stake_amount
+    if remaining != 0.0:
+      stake = float(np.nextafter(stake * (quantity / trade.amount), np.inf))
+    return self._exit_stake(trade, quantity, stake, rate, min_stake, exact=True)
+
+  def _liquidation_grind_zone(self, trade: Trade, rate: float) -> bool:
+    liquidation = trade.liquidation_price
+    if liquidation is None or liquidation <= 0.0:
+      return False
+    if trade.is_short:
+      if not 0.0 < rate < liquidation:
+        return False
+      if rate >= liquidation * 0.95:
+        return True
+    else:
+      if not rate > liquidation:
+        return False
+      if rate <= liquidation * 1.05:
+        return True
+
+    # Rearm only on a move back to safety. Check persisted state once per trade after a restart or proposal.
+    if self._rearmed_grind_trades is None:
+      self._rearmed_grind_trades = {}
+    if self._rearmed_grind_trades.get(trade.pair) != trade.id:
+      if trade.get_custom_data(key="liquidation_grind_target"):
+        trade.set_custom_data(key="liquidation_grind_target", value="")
+      self._rearmed_grind_trades[trade.pair] = trade.id
+    return False
+
+  def _liquidation_grind_derisk(
+    self,
+    trade: Trade,
+    current_time: datetime,
+    exit_rate: float,
+    min_stake: float,
+    profit_stake: float,
+    profit_ratio: float,
+    filled_exits: list[Order],
+    groups: tuple[list[Order], ...],
+  ) -> tuple[float, str] | None:
+    if sum(map(len, groups)) <= 2:
+      return None
+    # Proposing an order does not consume the episode. A fill does; native partial retries run first.
+    target = trade.get_custom_data(key="liquidation_grind_target")
+    if target and any(order.ft_order_tag == target for order in reversed(filled_exits)):
+      return None
+
+    direction = 1 if trade.is_short else -1
+    worst = min(
+      (order for group in groups for order in group),
+      key=lambda order: (direction * order.safe_price, order.order_filled_utc or order.order_date_utc, order.id),
+    )
+    quantity = worst.safe_filled
+    exit_amount = quantity * exit_rate / trade.leverage
+    remaining = (trade.amount - quantity) * exit_rate / trade.leverage
+    if exit_amount <= min_stake or remaining < min_stake * 1.55:
+      return None
+    ft_amount = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
+    if not 0.0 < ft_amount < trade.stake_amount:
+      return None
+
+    order_tag = f"{worst.ft_order_tag.removesuffix('_entry')}_derisk {worst.id}"
+    if target != order_tag:
+      trade.set_custom_data(key="liquidation_grind_target", value=order_tag)
+      if self._rearmed_grind_trades is not None:
+        self._rearmed_grind_trades.pop(trade.pair, None)
+    if not self.is_backtest_mode():
+      self.dp.send_msg(
+        self.notification_msg(
+          "de-risk",
+          tag=order_tag,
+          pair=trade.pair,
+          rate=exit_rate,
+          stake_amount=exit_amount,
+          profit_stake=profit_stake,
+          profit_ratio=profit_ratio,
+          stake_currency=self.config["stake_currency"],
+        )
+      )
+    log.info(
+      f"Liquidation grind de-risk [{current_time}] [{trade.pair}] | Rate: {exit_rate} | "
+      f"Stake amount: {exit_amount} | Coin amount: {quantity} | Tag: {order_tag}"
+    )
+    return -ft_amount, order_tag
+
+  @staticmethod
+  def _grind_derisk_move(grind_orders: list[Order], exit_rate: float, queue_move: float, mode: str) -> float:
+    if mode != "oldest":
+      return queue_move
+    # Open entries are newest first. Match the same lot selected for reduction.
+    oldest_rate = grind_orders[-1].safe_price
+    return (exit_rate - oldest_rate) / oldest_rate
+
+  @staticmethod
+  def _oldest_grind_profit(trade: Trade, entry: Order, exit_rate: float, sell_amount: float) -> tuple[float, float]:
+    # Use the proposed reduction, net of spot base fees and any minimum-stake reserve.
+    quantity = sell_amount * trade.leverage / exit_rate
+    entry_rate = entry.safe_price
+    direction = -1 if trade.is_short else 1
+    # Match V4 grind reporting: raw price move and close-fee adjusted stake value.
+    profit_rate = direction * (exit_rate - entry_rate) / entry_rate
+    profit_stake = direction * quantity * (exit_rate * (1 - trade.fee_close) - entry_rate)
+    return profit_rate, profit_stake
 
   def _grind_entry_before_derisk(
     self,
@@ -5937,10 +6040,14 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_15m_gt_3) | (rsi_3_1h_gt_50) | (rsi_3_4h_gt_55) | (aroonu_14_4h_lt_40) | (stochrsi_k_1h_lt_70))
       # 15m & 1h down move, 15m downtrend, 1h & 4h still high
       & ((rsi_3_15m_gt_5) | (rsi_3_1h_gt_15) | (cmf_20_15m_gt_neg_0_30) | (aroonu_14_1h_lt_50) | (aroonu_14_4h_lt_50))
+      # 15m & 1h & 1d down move, 4h downtrend, 4h still high
+      & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (cmf_20_4h_gt_neg_0_30) | (stochrsi_k_4h_lt_40))
       # 15m & 1h & 1d down move, 1d high & overbought
       & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_45) | (aroonu_14_1d_lt_70) | (roc_9_1d_lt_10))
       # 15m & 1h & 4h & 1d down move, 1d high
       & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_30) | (rsi_3_1d_gt_40) | (aroonu_14_1d_lt_90))
+      # 15m & 1h down move, 4h high, 1d high & overbought
+      & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_35) | (aroonu_14_4h_lt_70) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_70))
       # 15m & 1h & 4h down move, 1d high, 1d downtrend
       & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_60) | (stochrsi_k_1d_lt_60) | (roc_9_1d_gt_neg_30))
       # 15m & 1h & 4h down move, 1d high & overbought
@@ -5961,10 +6068,16 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_15m_gt_30) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_45) | (stochrsi_k_1h_lt_90) | (roc_9_1d_gt_neg_10))
       # 15m & 1h & 4h down move, 4h high, 15m downtrend
       & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_35) | (rsi_3_4h_gt_50) | (aroonu_14_4h_lt_70) | (roc_9_15m_gt_neg_10))
+      # 15m & 4h & 1d down move, 1h high & overbought
+      & ((rsi_3_15m_gt_35) | (rsi_3_4h_gt_40) | (rsi_3_1d_gt_40) | (stochrsi_k_1d_lt_70) | (roc_9_1d_lt_20))
       # 15m & 1h down move, 4h high, 4h & 1d overbought
       & ((rsi_3_15m_gt_40) | (rsi_3_1h_gt_45) | (aroonu_14_4h_lt_80) | (roc_9_4h_lt_40) | (roc_9_1d_lt_80))
       # 1h & 4h down move, 4h still high, 1h downtrend
       & ((rsi_3_1h_gt_3) | (rsi_3_4h_gt_20) | (aroonu_14_4h_lt_40) | (roc_9_1h_gt_neg_30))
+      # 1h & 4h down move, 15m & 1h downtrend
+      & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_30) | (cmf_20_15m_gt_neg_0_30) | (cmf_20_1h_gt_neg_0_50))
+      # 1h & 1d down move, 1h & 4h still not low enough, 1d downtrend
+      & ((rsi_3_1h_gt_5) | (rsi_3_1d_gt_5) | (stochrsi_k_1h_lt_30) | (stochrsi_k_4h_lt_30) | (roc_9_1d_gt_neg_15))
       # 1h & 4h & 1d down move, 1h downtrend
       & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (rsi_3_1d_gt_45) | (cmf_20_1h_gt_neg_0_50))
       # 1h & 4h down move, 1h & 4h downtrend
@@ -5977,12 +6090,22 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_20) | (stochrsi_k_4h_lt_80) | (roc_9_1h_gt_neg_10) | (roc_9_1d_gt_neg_30))
       # 1h & 4h & 1d down move, 1d high & overbought
       & ((rsi_3_1h_gt_15) | (rsi_3_4h_gt_20) | (rsi_3_1d_gt_40) | (stochrsi_k_1d_lt_60) | (roc_9_1d_lt_15))
+      # 1h & 1d down move, 4h still not low enough, 4h & 1d downtrend
+      & ((rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (stochrsi_k_4h_lt_20) | (roc_9_4h_gt_neg_40) | (roc_9_1d_gt_neg_50))
+      # 1h & 1d down move, 1d high & overbought
+      & ((rsi_3_1h_gt_15) | (rsi_3_1d_gt_25) | (stochrsi_k_1d_lt_70) | (roc_9_1d_lt_20))
+      # 1h & 4h down move, 1h high, 1h downtrend
+      & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_20) | (aroonu_14_1h_lt_80) | (roc_9_1h_gt_neg_15))
       # 1h & 4h & 1d down move, 1h & 4h downtrend
       & ((rsi_3_1h_gt_25) | (rsi_3_4h_gt_25) | (rsi_3_1d_gt_45) | (roc_9_1h_gt_neg_30) | (roc_9_4h_gt_neg_40))
       # 1h & 1d down move, 1d high & overbought
       & ((rsi_3_1h_gt_25) | (rsi_3_1d_gt_40) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_80))
+      # 1h & 4h down move, 1d high, 1h downtrend, 1d overbought
+      & ((rsi_3_1h_gt_30) | (rsi_3_4h_gt_30) | (aroonu_14_1d_lt_100) | (roc_9_1h_gt_neg_15) | (roc_9_1d_lt_15))
       # 1h down move, 4h & 1d high & overbought
       & ((rsi_3_1h_gt_30) | (aroonu_14_4h_lt_80) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_30) | (roc_9_1d_lt_50))
+      # 1h & 4h down move, 4h high, 4h & 1d overbought
+      & ((rsi_3_1h_gt_35) | (rsi_3_4h_gt_65) | (aroonu_14_4h_lt_90) | (roc_9_4h_lt_10) | (roc_9_1d_lt_80))
       # 1h & 4h down move, 1h high, 4h & 1d downtrend
       & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_45) | (stochrsi_k_1h_lt_70) | (roc_9_4h_gt_neg_10) | (roc_9_1d_gt_neg_35))
       # 1h & 4h down move, 1h high, 4h high, 1d downtrend
@@ -5999,8 +6122,16 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1h_gt_60) | (rsi_3_4h_gt_65) | (stochrsi_k_15m_lt_80) | (roc_9_4h_lt_20) | (roc_9_1d_lt_30))
       # 1h down move, 1h & 4h & 1d high, 4h overbought
       & ((rsi_3_1h_gt_60) | (aroonu_14_1h_lt_90) | (aroonu_14_4h_lt_100) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_20))
+      # 4h & 1d down move, 1d still high, 1h & 4h downtrend
+      & ((rsi_3_4h_gt_3) | (rsi_3_1d_gt_30) | (aroonu_14_1d_lt_50) | (roc_9_1h_gt_neg_10) | (roc_9_4h_gt_neg_40))
       # 4h & 1d down move, 1h downtrend, 15m high, 1d downtrend
       & ((rsi_3_4h_gt_5) | (rsi_3_1d_gt_5) | (cmf_20_1h_gt_neg_0_30) | (stochrsi_k_15m_lt_70) | (roc_9_1d_gt_neg_25))
+      # 4h & 1d down move, 4h & 1d still high, 4h downtrend
+      & ((rsi_3_4h_gt_10) | (rsi_3_1d_gt_30) | (aroonu_14_4h_lt_40) | (aroonu_14_1d_lt_40) | (roc_9_4h_gt_neg_20))
+      # 4h down move, 1h still high, 1h & 4h downtrend
+      & ((rsi_3_4h_gt_10) | (stochrsi_k_1h_lt_40) | (roc_9_1h_gt_neg_10) | (roc_9_4h_gt_neg_40))
+      # 4h & 1d down move, 4h high, 1d high & overbought
+      & ((rsi_3_4h_gt_25) | (rsi_3_1d_gt_60) | (aroonu_14_4h_lt_60) | (aroonu_14_1d_lt_60) | (roc_9_1d_lt_60))
       # 4h & 1d down move, 4h downtrend, 1d high, 4h downtrend
       & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_40) | (cmf_20_4h_gt_neg_0_40) | (aroonu_14_1d_lt_70) | (roc_9_4h_gt_neg_15))
       # 4h & 1d down move, 15m high, 1h & 4h still high
@@ -6049,6 +6180,8 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_1h_gt_10) | (aroonu_14_4h_gt_20) | (roc_9_1d_gt_neg_15))
       # 1h & 4h & 1d down move, 15m & 1d low
       & ((rsi_3_1h_gt_25) | (rsi_3_4h_gt_25) | (rsi_3_1d_gt_25) | (aroonu_14_15m_gt_0) | (aroonu_14_1d_gt_0))
+      # 1h down move, 4h low, 15m low, 1d oversold
+      & ((rsi_3_1h_gt_25) | (aroonu_14_4h_gt_30) | (stochrsi_k_15m_gt_30) | (roc_9_1d_gt_neg_30))
       # 1h & 4h & 1d down move, 4h low, 1d oversold
       & ((rsi_3_1h_gt_30) | (rsi_3_4h_gt_30) | (rsi_3_1d_gt_35) | (stochrsi_k_4h_gt_20) | (roc_9_1d_gt_neg_30))
       # 1h & 4h up move, 1d low, 1d oversold
@@ -6069,6 +6202,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       # 1d down move, 15m & 1h & 4h low, 1d oversold
       & ((rsi_3_1d_gt_10) | (aroonu_14_15m_gt_0) | (aroonu_14_1h_gt_20) | (aroonu_14_4h_gt_20) | (roc_9_1d_gt_neg_10))
+      # 1d down move, 15m & 4h & 1d low, 4h low
+      & ((rsi_3_1d_gt_15) | (aroonu_14_15m_gt_30) | (aroonu_14_4h_gt_30) | (aroonu_14_1d_gt_0) | (stochrsi_k_4h_gt_30))
     )
 
     df["global_protections_short_pump"] = True
@@ -6310,15 +6445,201 @@ class NostalgiaForInfinityX8(IStrategy):
       else:
         leverage_override = self.futures_mode_leverage_short
     if leverage_override is not None:
-      return leverage_override
+      leverage = leverage_override
+    else:
+      long_rebuy_mode_tags = self.long_rebuy_mode_tags
+      long_grind_mode_tags = self.long_grind_mode_tags
+      if all(c in long_rebuy_mode_tags for c in enter_tags):
+        leverage = self.futures_mode_leverage_rebuy_mode
+      elif all(c in long_grind_mode_tags for c in enter_tags):
+        leverage = self.futures_mode_leverage_grind_mode
+      else:
+        leverage = self.futures_mode_leverage
 
-    long_rebuy_mode_tags = self.long_rebuy_mode_tags
-    long_grind_mode_tags = self.long_grind_mode_tags
-    if all(c in long_rebuy_mode_tags for c in enter_tags):
-      return self.futures_mode_leverage_rebuy_mode
-    elif all(c in long_grind_mode_tags for c in enter_tags):
-      return self.futures_mode_leverage_grind_mode
-    return self.futures_mode_leverage
+    # Leave room for de-risk and round the cap down for integer-only venues such as Hyperliquid.
+    return max(1.0, min(leverage, max_leverage // 2.0))
+
+  @staticmethod
+  def _has_entry_amount(trade: Trade, stake: float, entry_rate: float) -> bool:
+    if trade.trading_mode != "futures":
+      return True
+
+    # Match Freqtrade's operation order: even a stake at the theoretical minimum can truncate to zero.
+    amount = (stake / entry_rate) * trade.leverage
+    amount = amount_to_contract_precision(amount, trade.amount_precision, trade.precision_mode, trade.contract_size)
+    return amount > 0.0
+
+  def _entry_stake(
+    self, trade: Trade, stake: float, entry_rate: float, max_stake: float, lift_limit: float | None = None
+  ) -> float | None:
+    if stake > max_stake:
+      return None
+    if self._has_entry_amount(trade, stake, entry_rate):
+      return stake
+    if stake <= 0.0:
+      return None
+
+    # max_stake already includes available funds. Wallets also deducts the open stake from the exchange limit.
+    limit = min(max_stake, lift_limit) if lift_limit is not None else max_stake
+    exchange = self.dp._exchange
+    if exchange is not None:
+      pair_limit = exchange.get_max_pair_stake_amount(trade.pair, entry_rate, trade.leverage)
+      limit = min(limit, pair_limit - trade.stake_amount)
+    if not np.isfinite(limit) or limit <= stake or not self._has_entry_amount(trade, limit, entry_rate):
+      return None
+
+    # Only on a zero-sized add: bracket the first executable float using Freqtrade's own contract conversion.
+    # The lower bound rounds to zero, the upper bound is funded and tradable.
+    while True:
+      mid = stake + (limit - stake) / 2.0
+      if mid == stake or mid == limit:
+        return limit
+      if self._has_entry_amount(trade, mid, entry_rate):
+        limit = mid
+      else:
+        stake = mid
+
+  def _v4_grind_entry_stake(
+    self,
+    trade: Trade,
+    stake: float,
+    entry_rate: float,
+    min_stake: float,
+    max_stake: float,
+    first_cost: float,
+    current_notional: float,
+    is_grind_first: bool,
+  ) -> float | None:
+    if stake < min_stake:
+      return None
+    # Grind First and mode 120 already clamp max_stake to the remaining slot budget.
+    room = max_stake if is_grind_first else (first_cost * self.system_v4_max_stake - current_notional) / trade.leverage
+    if self._grind_entry_tag == "g_pre_derisk":
+      cap = first_cost * self.system_v4_grind_entry_before_derisk_max_stake
+      room = min(room, (cap - current_notional) / trade.leverage)
+    elif self._grind_entry_tag == "g5_liq2":
+      cap = first_cost * self.system_v4_grind_5_liquidation_rescue_max_stake / trade.leverage
+      room = min(room, cap - trade.stake_amount)
+    return self._entry_stake(trade, stake, entry_rate, max_stake, room)
+
+  def _exit_stake(
+    self, trade: Trade, quantity: float, stake: float, rate: float, min_stake: float, *, exact: bool = False
+  ) -> float:
+    if trade.trading_mode != "futures":
+      return stake
+
+    # The live bot uses current market precision, while Trade settles using its saved precision.
+    saved = (trade.amount_precision, trade.precision_mode, trade.contract_size)
+    precision = saved
+    exchange = self.dp._exchange
+    if exchange is not None and not self.is_backtest_mode():
+      precision = (
+        exchange.get_precision_amount(trade.pair),
+        exchange.precisionMode,
+        exchange.get_contract_size(trade.pair),
+      )
+    if precision[0] is None or precision[1] is None:
+      return stake
+
+    target = amount_to_contract_precision(quantity, *precision)
+    if target <= 0.0 or target > min(quantity, trade.amount) or (exact and target != quantity):
+      return 0.0
+    if saved != precision and amount_to_contract_precision(quantity, *saved) != target:
+      return 0.0
+    # The exchange normalizes the bot's coin amount again when creating the order.
+    if amount_to_contract_precision(target, *precision) != target:
+      return 0.0
+    if target == trade.amount:
+      return trade.stake_amount
+    if target * rate / trade.leverage < min_stake:
+      return 0.0
+
+    # Freqtrade converts the negative callback stake back to coins on the trade's entry basis.
+    position = FtPrecise(trade.amount)
+    basis = FtPrecise(trade.stake_amount)
+
+    def exit_quantity(value: float) -> float:
+      amount = abs(float(FtPrecise(-value) * position / basis))
+      return amount_to_contract_precision(amount, *precision)
+
+    if exit_quantity(stake) == target:
+      return stake
+
+    # Move just above the contract boundary, and accept only the exact intended order size.
+    corrected = float(np.nextafter(float(FtPrecise(target) * basis / position), np.inf))
+    return corrected if corrected <= trade.stake_amount and exit_quantity(corrected) == target else 0.0
+
+  @staticmethod
+  def _v4_grind_quantity(trade: Trade, orders: list[Order], quantity: float) -> float:
+    # A float sum of whole lots can already be one tick short when truncated (0.06 + 0.01).
+    if trade.trading_mode == "futures" and len(orders) > 1:
+      return float(sum((FtPrecise(order.safe_filled) for order in orders), FtPrecise(0)))
+    return quantity
+
+  @staticmethod
+  def _v4_level_quantity(trade: Trade, entry: Order, fraction: float) -> float:
+    if trade.trading_mode == "futures":
+      return float(FtPrecise(entry.safe_filled) * FtPrecise(fraction))
+    return entry.safe_filled * fraction
+
+  @staticmethod
+  def _exit_remainder(trade: Trade, order: Order) -> float:
+    remaining = order.safe_remaining
+    if trade.trading_mode != "futures":
+      return remaining
+    # Correct float subtraction without enlarging a smaller exchange-reported remainder.
+    unfilled = float(FtPrecise(order.safe_amount) - FtPrecise(order.safe_filled))
+    return unfilled if remaining == order.safe_amount - order.safe_filled else min(remaining, unfilled)
+
+  def _v4_retry_stake(self, trade: Trade, order: Order, rate: float, min_stake: float) -> float:
+    quantity = min(self._exit_remainder(trade, order), trade.amount)
+    if quantity * rate / trade.leverage <= min_stake:
+      return 0.0
+    if quantity < trade.amount and not self._has_exit_reserve(trade, quantity, rate, min_stake):
+      return 0.0
+    return self._exit_stake(trade, quantity, quantity * trade.stake_amount / trade.amount, rate, min_stake)
+
+  def _has_exit_reserve(self, trade: Trade, quantity: float, rate: float, min_stake: float) -> bool:
+    if trade.trading_mode == "futures":
+      return quantity <= self._reduction_limit(trade, rate, min_stake)
+    # Preserve the spot comparison at equality: subtracting the reserve first can lose a tick.
+    return (trade.amount - quantity) * rate / trade.leverage >= min_stake * 1.55
+
+  @staticmethod
+  def _reduction_limit(trade: Trade, rate: float, min_stake: float) -> float:
+    # Subtract the reserve before converting to float: 16 - 6 * 1.55 must still allow 6.7 coins.
+    reserve = FtPrecise(min_stake) * FtPrecise(1.55) * FtPrecise(trade.leverage)
+    return float((FtPrecise(trade.amount) * FtPrecise(rate) - reserve) / FtPrecise(rate))
+
+  def _v4_reduction(
+    self,
+    trade: Trade,
+    quantity: float,
+    rate: float,
+    min_stake: float,
+    *,
+    allow_clip: bool = True,
+    current_stake_amount: float | None = None,
+  ) -> tuple[float, float]:
+    if trade.trading_mode == "futures":
+      limit = self._reduction_limit(trade, rate, min_stake)
+      if not allow_clip and quantity > limit:
+        return 0.0, 0.0
+      quantity = min(quantity, limit)
+      value = quantity * rate / trade.leverage
+    else:
+      # Legacy spot checks the current quote, then clips at the exit quote.
+      current = trade.amount * rate if current_stake_amount is None else current_stake_amount
+      value = quantity * rate / trade.leverage
+      if current / trade.leverage - value < min_stake * 1.55:
+        if not allow_clip:
+          return 0.0, 0.0
+        value = trade.amount * rate / trade.leverage - min_stake * 1.55
+    if value <= min_stake:
+      return value, 0.0
+
+    stake = value * trade.leverage * (trade.stake_amount / trade.amount) / rate
+    return value, self._exit_stake(trade, quantity, stake, rate, min_stake)
 
   # Correct Min Stake
   # ---------------------------------------------------------------------------------------------
@@ -8680,6 +9001,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_40) | (aroonu_14_1h_lt_80) | (roc_9_1d_lt_10))
             # 1h down move, 4h still high, 1d overbought
             & ((rsi_3_1h_gt_40) | (aroonu_14_4h_lt_40) | (roc_9_1d_lt_100))
+            # 1h & 4h & 1d down move, 4h & 1d high
+            & ((rsi_3_1h_gt_45) | (rsi_3_4h_gt_45) | (rsi_3_1d_gt_65) | (stochrsi_k_4h_lt_60) | (stochrsi_k_1d_lt_70))
             # 1h & 4h down move, 4h high
             & ((rsi_3_1h_gt_45) | (rsi_3_4h_gt_60) | (aroonu_14_4h_lt_100))
             # 1h & 4h down move, 1h high
@@ -9079,6 +9402,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_60) | (stochrsi_k_1d_lt_60) | (roc_9_1d_gt_neg_30))
             # 15m & 1h & 4h down move, 15m still high, 4h high
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_50) | (rsi_3_4h_gt_60) | (aroonu_14_15m_lt_40) | (stochrsi_k_4h_lt_80))
+            # 15m & 1h down move, 1h high, 1d overbought
+            & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_50) | (stochrsi_k_1h_lt_70) | (roc_9_1d_lt_50))
             # 15m & 4h & 1d down move, 15m & 1d high
             & ((rsi_3_15m_gt_25) | (rsi_3_4h_gt_25) | (rsi_3_1d_gt_60) | (aroonu_14_15m_lt_70) | (aroonu_14_1d_lt_70))
             # 15m & 4h down move, 15m high
@@ -9133,6 +9458,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_30) | (rsi_3_1d_gt_35) | (aroonu_14_15m_lt_70) | (stochrsi_k_1d_lt_70))
             # 15m & 4h down move, 4h high
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_35) | (aroonu_14_4h_lt_70))
+            # 15m & 4h down move, 1h & 4h still high
+            & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_50) | (stochrsi_k_1h_lt_40) | (stochrsi_k_4h_lt_50))
             # 15m & 1d down move, 15m still high, 1h high
             & ((rsi_3_15m_gt_30) | (rsi_3_1d_gt_35) | (aroonu_14_15m_lt_40) | (aroonu_14_1h_lt_90))
             # 15m down move, 1d high, 15m high
@@ -9208,7 +9535,7 @@ class NostalgiaForInfinityX8(IStrategy):
             # 1h down move, 1h still not low enough, 1d downtrend
             & ((rsi_3_1h_gt_15) | (stochrsi_k_1h_lt_30) | (roc_9_1d_gt_neg_30))
             # 1h & 4h & 1d down move, 1h stil high, 1d downtrend
-            & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_25) | (rsi_3_1d_gt_25) | (aroonu_14_1h_lt_40) | (roc_9_1d_gt_neg_20))
+            & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_25) | (rsi_3_1d_gt_25) | (aroonu_14_1h_lt_40) | (roc_9_1d_gt_neg_15))
             # 1h & 4h down move, 1d high
             & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_25) | (aroonu_14_1d_lt_80))
             # 1h & 4h down move, 1d overbought
@@ -9938,6 +10265,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_30) | (rsi_3_4h_gt_50) | (aroonu_14_1d_lt_80) | (roc_9_1d_gt_neg_30))
             # 1h & 4h & 1d down move, 1h & 4h still high
             & ((rsi_3_1h_gt_35) | (rsi_3_4h_gt_35) | (rsi_3_1d_gt_35) | (stochrsi_k_1h_lt_50) | (stochrsi_k_4h_lt_50))
+            # 1h & 4h down move, 4h downtrend, 1d overbought
+            & ((rsi_3_1h_gt_35) | (rsi_3_4h_gt_35) | (roc_9_4h_gt_neg_20) | (roc_9_1d_lt_20))
             # 1h down move, 1h high, 4h high & overbought
             & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_70) | (aroonu_14_4h_lt_70) | (roc_9_4h_lt_10))
             # 1h down move, 1h high, 1d overbought
@@ -10970,6 +11299,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_30) | (rsi_3_1h_gt_55) | (stochrsi_k_1h_lt_80))
             # 15m & 4h down move, 15m high
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_30) | (stochrsi_k_15m_lt_70))
+            # 15m & 4h down move, 1h & 4h still high
+            & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_50) | (stochrsi_k_1h_lt_40) | (stochrsi_k_4h_lt_50))
             # 15m & 1d down move, 1h & 1d high
             & ((rsi_3_15m_gt_30) | (rsi_3_1d_gt_30) | (stochrsi_k_1h_lt_70) | (stochrsi_k_1d_lt_80))
             # 15m down move, 1h high & overbought
@@ -14103,6 +14434,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_30) | (aroonu_14_4h_lt_50) | (roc_9_1d_gt_neg_40))
             # 4h down move, 1d high, 1d downtrend
             & ((rsi_3_4h_gt_35) | (stochrsi_k_1d_lt_60) | (roc_9_1d_gt_neg_30))
+            # 4h down move, 4h downtrend, 1d overbought
+            & ((rsi_3_4h_gt_35) | (roc_9_4h_gt_neg_20) | (roc_9_1d_lt_20))
             # 4h down move, 4h high & overbought
             & ((rsi_3_4h_gt_45) | (aroonu_14_4h_lt_60) | (roc_9_4h_lt_20))
             # 4h down move, 1d high, 1d downtrend
@@ -14716,6 +15049,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_10) | (aroonu_14_4h_lt_40))
             # 1h & 1d down move, 5m moving down
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_15) | (roc_2 > -0.0))
+            # 1h & 1`d down move, 1d high
+            & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_15) | (aroonu_14_1d_lt_60))
             # 1h & 1d down move, 4h still high
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_30) | (aroonu_14_4h_lt_50))
             # 15m & 1d down move, 1d high
@@ -15064,6 +15399,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_15) | (rsi_3_4h_gt_60) | (rsi_3_1d_gt_60) | (aroonu_14_1d_lt_60) | (roc_9_1d_lt_20))
             # 1h & 1d down move, 1d still high
             & ((rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_1d_lt_50))
+            # 1h down move, 1h & 4h downtrend
+            & ((rsi_3_1h_gt_15) | (cmf_20_1h_gt_neg_0_20) | (cmf_20_4h_gt_neg_0_20))
             # 1h down move, 1h still high, 1d overbought
             & ((rsi_3_1h_gt_15) | (aroonu_14_1h_lt_40) | roc_9_1d_lt_50)
             # 1h down move, 1d high, 4h downtrend
@@ -15903,6 +16240,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_15) | (rsi_3_1d_gt_45) | (stochrsi_k_1d_lt_50))
             # 15m & 1h & 4h down move, 4h high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_25) | (aroonu_14_4h_lt_70))
+            # 15m & 1h & 1d down move, 1d high
+            & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_1d_lt_60))
             # 15m & 1h down move, 15m high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (aroonu_14_15m_lt_60))
             # 15m & 1h down move, 1h still high
@@ -16482,6 +16821,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_20) | (stochrsi_k_1d_lt_80) | (roc_9_4h_gt_neg_20))
             # 1h down move, 4h high
             & ((rsi_3_1h_gt_20) | (stochrsi_k_4h_lt_80))
+            # 1h & 4h down move, 1d high & overbought
+            & ((rsi_3_1h_gt_25) | (rsi_3_4h_gt_25) | (aroonu_14_1d_lt_80) | roc_9_1d_lt_30)
             # 1h & 4h down move, 1h still not low enough
             & ((rsi_3_1h_gt_25) | (rsi_3_4h_gt_25) | (stochrsi_k_1h_lt_20))
             # 1h & 4h down move, 1d overbought
@@ -16489,7 +16830,7 @@ class NostalgiaForInfinityX8(IStrategy):
             # 1h & 4h down move, 4h high
             & ((rsi_3_1h_gt_25) | (rsi_3_4h_gt_30) | (aroonu_14_4h_lt_60))
             # 1h down move, 4h & 1d high
-            & ((rsi_3_1h_gt_25) | (aroonu_14_4h_lt_60) | aroonu_14_1d_lt_100)
+            & ((rsi_3_1h_gt_25) | (aroonu_14_4h_lt_60) | (aroonu_14_1d_lt_100))
             # 1h down move, 4h high, 4h downtrend
             & ((rsi_3_1h_gt_25) | (aroonu_14_4h_lt_70) | (cmf_20_4h_gt_neg_0_50))
             # 1h down move, 4h high & overbought
@@ -17023,6 +17364,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_25) | (aroonu_14_1h_lt_70) | (aroonu_14_1d_lt_90))
             # 1h down move, 1h still not low enough, 4h still high
             & ((rsi_3_1h_gt_25) | (stochrsi_k_1h_lt_30) | (stochrsi_k_4h_lt_50))
+            # 1h down move, 1h high, 1d downtrend
+            & ((rsi_3_1h_gt_25) | (stochrsi_k_1h_lt_70) | (roc_9_1d_gt_neg_20))
             # 1h down move, 4h high, 1d downtrend
             & ((rsi_3_1h_gt_25) | (stochrsi_k_4h_lt_80) | (roc_9_1d_gt_neg_40))
             # 1h down move, 1h still high, 1h downtrend
@@ -17500,6 +17843,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_45) | (rsi_3_1h_gt_60) | (stochrsi_k_15m_lt_50) | (stochrsi_k_1h_lt_50))
             # 15m & 1h down move, 1h & 4h high
             & ((rsi_3_15m_gt_45) | (rsi_3_1h_gt_60) | (stochrsi_k_1h_lt_70) | (stochrsi_k_4h_lt_90))
+            # 15m & 1h down move, 15m & 1h high
+            & ((rsi_3_15m_gt_45) | (rsi_3_1h_gt_65) | (aroonu_14_15m_lt_70) | (aroonu_14_1h_lt_70))
             # 15m & 1h down move, 1h & 4h & 1d overbought
             & ((rsi_3_15m_gt_45) | (rsi_3_1h_gt_65) | (roc_9_1h_lt_20) | (roc_9_4h_lt_30) | (roc_9_1d_lt_50))
             # 15m & 4h down move, 15m & 4h high
@@ -17742,6 +18087,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((aroonu_14_1h_lt_100) | (aroonu_14_4h_lt_100) | (aroonu_14_1d_lt_100))
             # 1h & 4h high, 1d overbought
             & ((aroonu_14_1h_lt_100) | (aroonu_14_4h_lt_100) | (roc_9_1d_lt_20))
+            # 1h & 1d high, 1d overbought
+            & ((aroonu_14_1h_lt_100) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_60))
             # 4h uptrend active
             & (aroonu_14_4h_gt_50)
             # 4h & 1d high, 1d overbought
@@ -19294,11 +19641,13 @@ class NostalgiaForInfinityX8(IStrategy):
             # 1d down move, 1h still not low enough
             & ((rsi_3_1d_gt_5) | (stochrsi_k_1h_lt_20))
             # 1h & 4h high, 4h overbought
-            & ((aroonu_14_1h_lt_60) | aroonu_14_4h_lt_100 | (roc_9_4h_lt_30))
+            & ((aroonu_14_1h_lt_60) | (aroonu_14_4h_lt_100) | (roc_9_4h_lt_30))
             # 4h & 1d high, 4h overbought
-            & ((aroonu_14_4h_lt_60) | aroonu_14_1d_lt_100 | (roc_9_4h_lt_40))
+            & ((aroonu_14_4h_lt_60) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_40))
             # 4h & 1d high,1d overbought
-            & (aroonu_14_4h_lt_70 | aroonu_14_1d_lt_100 | roc_9_1d_lt_50)
+            & (aroonu_14_4h_lt_70 | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_50))
+            # 4h high, 4h & 1d downtrend
+            & ((aroonu_14_4h_lt_70) | (roc_9_4h_gt_neg_10) | (roc_9_1d_gt_neg_20))
             # 1d red, 4h down move, 1h still high
             & ((change_pct_1d_gt_neg_30) | (rsi_3_4h_gt_30) | (stochrsi_k_1h_lt_50))
             # 1d top wick, 4h down move, 1d high
@@ -19985,6 +20334,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_30) | (aroonu_14_15m_lt_50) | (roc_9_1d_lt_10))
             # 15m & 4h down mve, 1h high
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_30) | (stochrsi_k_1h_lt_80))
+            # 15m & 4h down move, 1h & 4h still high
+            & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_50) | (stochrsi_k_1h_lt_40) | (stochrsi_k_4h_lt_50))
             # 15m & 4h down move, 4h high
             & ((rsi_3_15m_gt_30) | (rsi_3_4h_gt_45) | (stochrsi_k_4h_lt_80))
             # 15m & 1d down move, 1d high & overbought
@@ -20021,8 +20372,10 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (stochrsi_k_15m_lt_70))
             # 1h & 4h down move, 4h still not low enough
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_15) | (aroonu_14_4h_lt_30))
+            # 1h & 4h & 1d down move, 1h still high
+            & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_20) | (rsi_3_1d_gt_20) | (stochrsi_k_1h_lt_40))
             # 1h & 4h down move, 4h still high
-            & ((rsi_3_1h_gt_10) | rsi_3_4h_gt_20 | (aroonu_14_4h_lt_40))
+            & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_20) | (aroonu_14_4h_lt_40))
             # 1h & 4h down move, 4h high
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_25) | (stochrsi_k_4h_lt_60))
             # 1h & 4h down move, 4h high
@@ -20193,6 +20546,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_30) | (stochrsi_k_4h_lt_50))
             # 4h & 1d down move, 1d high
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_60) | (aroonu_14_1d_lt_90))
+            # 4h down move, 15m still not low enough, 1d still high, 1d downtrend
+            & ((rsi_3_4h_gt_30) | (aroonu_14_15m_lt_20) | (aroonu_14_1d_lt_40) | (roc_9_1d_gt_neg_10))
             # 4h down move, 15m high, 1h high
             & ((rsi_3_4h_gt_30) | (aroonu_14_15m_lt_60) | (stochrsi_k_1h_lt_80))
             # 4h down move, 15m & 4h high
@@ -20534,6 +20889,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (stochrsi_k_1d_lt_20))
             # 1h & 4h down move, 15m still high
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_15) | (stochrsi_k_15m_lt_50))
+            # 1h & 4h & 1d down move, 1h still high
+            & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_20) | (rsi_3_1d_gt_20) | (stochrsi_k_1h_lt_40))
             # 1h & 4h & 1d down move, 1d downtrend
             & ((rsi_3_1h_gt_10) | (rsi_3_4h_gt_20) | (rsi_3_1d_gt_25) | (roc_9_1d_gt_neg_40))
             # 1h & 4h & 1d down move, 4h still not low enough
@@ -20618,6 +20975,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_60) | (aroonu_14_4h_lt_80) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_30))
             # 1h down move, 4h & 1d high & overbought
             & ((rsi_3_1h_gt_40) | (aroonu_14_4h_lt_90) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_60) | (roc_9_1d_lt_60))
+            # 1h & 4h & 1d down move, 4h & 1d high
+            & ((rsi_3_1h_gt_45) | (rsi_3_4h_gt_45) | (rsi_3_1d_gt_65) | (stochrsi_k_4h_lt_60) | (stochrsi_k_1d_lt_70))
             # 1h & 4h down move, 1d high & overbought
             & ((rsi_3_1h_gt_45) | (rsi_3_4h_gt_60) | (aroonu_14_1d_lt_90) | (roc_9_1d_lt_40))
             # 1h & 1d down move, 1h high
@@ -20708,6 +21067,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_30) | (stochrsi_k_4h_lt_50))
             # 4h & 1d down move, 1d high
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_60) | (aroonu_14_1d_lt_90))
+            # 4h down move, 15m still not low enough, 1d still high, 1d downtrend
+            & ((rsi_3_4h_gt_30) | (aroonu_14_15m_lt_20) | (aroonu_14_1d_lt_40) | (roc_9_1d_gt_neg_10))
             # 4h down move, 15m high, 1h high
             & ((rsi_3_4h_gt_30) | (aroonu_14_15m_lt_60) | (stochrsi_k_1h_lt_80))
             # 4h down move, 4h high, 1d high
@@ -21208,6 +21569,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_25) | (rsi_3_4h_gt_35) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_40))
             # 15m & 1h & 4h down move, 1h still high, 15m still high
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_35) | (aroonu_14_1h_lt_50) | (stochrsi_k_15m_lt_50))
+            # 15m & 1h down move, 1h high, 4h downtrend
+            & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_30) | (aroonu_14_1h_lt_60) | (roc_9_4h_gt_neg_15))
             # 15m & 1h & 4h & 1d down move, 1d high
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_35) | (rsi_3_4h_gt_45) | (rsi_3_1d_gt_45) | (aroonu_14_1d_lt_100))
             # 15m & 1h down move, 4h high
@@ -21376,6 +21739,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_30) | (aroonu_14_1h_lt_70) | (aroonu_14_4h_lt_100))
             # 1h down move, 1h high, 4h high
             & ((rsi_3_1h_gt_30) | (aroonu_14_1h_lt_80) | (stochrsi_k_4h_lt_80))
+            # 1h & 1d down move, 1h high, 1d overbought
+            & ((rsi_3_1h_gt_40) | (rsi_3_1d_gt_40) | (aroonu_14_1h_lt_70) | (rsi_14_1d_lt_40))
             # 1h down move, 4h high, 1h overbought
             & ((rsi_3_1h_gt_40) | (aroonu_14_4h_lt_80) | (roc_9_1h_lt_10))
             # 1h & 4h down move, 1h high, 4h overbought
@@ -21454,6 +21819,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_55) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_100))
             # 4h down move, 4h high, 1d high & overbought
             & ((rsi_3_4h_gt_60) | (aroonu_14_4h_lt_80) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_40))
+            # 1d down move, 4h high, 1d downtrend
+            & ((rsi_3_1d_gt_5) | (stochrsi_k_4h_lt_60) | (roc_9_1d_gt_neg_20))
             # 1d down move, 4h still not low enough, 4h downtrend
             & ((rsi_3_1d_gt_10) | (stochrsi_k_4h_lt_30) | (roc_9_4h_gt_neg_15))
             # 1d down move, 4h & 1d downtrend
@@ -21664,6 +22031,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_15) | (roc_9_4h_lt_30) | (roc_9_1d_lt_50))
             # 1h & 4h & 1d down move, 1d still high, 4h downtrend
             & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_20) | (rsi_3_1d_gt_35) | (stochrsi_k_1d_lt_40) | (roc_9_4h_gt_neg_10))
+            # 1h & 4h down move, 4h still high
+            & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_20) | (aroonu_14_4h_lt_50))
             # 1h & 4h down move, 4h high
             & ((rsi_3_1h_gt_20) | (rsi_3_4h_gt_35) | (aroonu_14_4h_lt_70))
             # 1h & 4h down move, 1d high & overbought
@@ -21722,6 +22091,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_40) | (stochrsi_k_4h_lt_90) | (roc_9_1d_gt_neg_20))
             # 1h down move, 1h & 4h high
             & ((rsi_3_1h_gt_45) | (aroonu_14_1h_lt_80) | (aroonu_14_4h_lt_100))
+            # 1h & 4h down move, 1d high & overbought
+            & ((rsi_3_1h_gt_50) | (rsi_3_4h_gt_50) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_30))
             # 1h down move, 1h high, 4h overbought
             & ((rsi_3_1h_gt_50) | (aroonu_14_1h_lt_80) | (roc_9_4h_lt_10))
             # 1h down move, 4h high & overbought
@@ -21772,6 +22143,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_45) | (rsi_3_1d_gt_45) | (stochrsi_k_1h_lt_70))
             # 4h down move, 1d high & overbought
             & ((rsi_3_4h_gt_55) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_80))
+            # 1d down move, 4h & 1d downtrend
+            & ((rsi_3_1d_gt_5) | (roc_9_4h_gt_neg_10) | (roc_9_1d_gt_neg_20))
             # 1d down move, 1d high, 1d downtrend
             & ((rsi_3_1d_gt_15) | (aroonu_14_1d_lt_70) | (roc_9_1d_gt_neg_20))
             # 1d down move, 1h high
@@ -23619,6 +23992,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_25) | (rsi_3_4h_gt_60) | (aroonu_14_4h_lt_60) | (roc_9_4h_lt_10))
             # 16m & 1h down move, 1h still high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_25) | (stochrsi_k_1h_lt_40))
+            # 15m & 1h & 4h & 1d down move, 1h still high
+            & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_35) | (rsi_3_1d_gt_40) | (stochrsi_k_1h_lt_50))
             # 15m & 1h & 4h & 1d down move, 15m still high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_60) | (rsi_3_1d_gt_60) | (aroonu_14_15m_lt_50))
             # 15m & 1h down move, 15m still high, 1h high
@@ -26533,6 +26908,10 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_40) | (rsi_3_1h_gt_60) | (aroonu_14_15m_lt_70))
             # 15m & 1h down move, 15m high
             & ((rsi_3_15m_gt_45) | (rsi_3_1h_gt_55) | (aroonu_14_15m_lt_70))
+            # 1h down move, 15m high
+            & ((rsi_3_1h_gt_45) | (stochrsi_k_15m_lt_80))
+            # 15m down move, 15m high, 1d high & overbought
+            & ((rsi_3_15m_gt_50) | (aroonu_14_15m_lt_60) | (aroonu_14_1d_lt_90) | (roc_9_1d_lt_10))
             # 15m up move, 15m still high, 1h high, 1d still not low enough
             & ((rsi_3_15m_lt_70) | (rsi_14_15m_lt_50) | (stochrsi_k_1h_lt_80) | (stochrsi_k_1d_lt_30))
             # 15m up move, 4h still high, 15m high, 1h still high
@@ -26555,6 +26934,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_45) | (rsi_3_4h_gt_45) | (aroonu_14_15m_lt_60))
             # 1h & 4h & 1d down move, 1h high
             & ((rsi_3_1h_gt_50) | (rsi_3_4h_gt_50) | (rsi_3_1d_gt_50) | (aroonu_14_1h_lt_70))
+            # 1h & 4h down move, 15m & 1d high
+            & ((rsi_3_1h_gt_55) | (rsi_3_4h_gt_55) | (stochrsi_k_15m_lt_60) | (stochrsi_k_1d_lt_60))
             # 1h down move, 1d high, 15m still high
             & ((rsi_3_1h_gt_55) | (rsi_14_1d_lt_60) | (aroonu_14_15m_lt_50) | (stochrsi_k_1d_lt_70))
             # 1h & 4h down move, 1h high, 4h still not low enough
@@ -26611,6 +26992,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_50) | (stochrsi_k_4h_lt_20) | (stochrsi_k_1d_lt_90))
             # 4h down move, 1h still high, 1d high & overbought
             & ((rsi_3_4h_gt_60) | (stochrsi_k_1h_lt_40) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_10))
+            # 1d down move, 1h & 4h still high
+            & ((rsi_3_1d_gt_15) | (stochrsi_k_1h_lt_40) | (stochrsi_k_4h_lt_40))
             # 1d down move, 1d still high, 1d downtrend
             & ((rsi_3_1d_gt_20) | (aroonu_14_1d_lt_40) | (roc_9_1d_gt_neg_10))
             # 1d down move, 15m high, 1d downtrend
@@ -27826,6 +28209,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_35) | (rsi_3_4h_gt_50) | (aroonu_14_4h_lt_70))
             # 15m & 1h & 4h down move, 1d high & overbought
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_35) | (rsi_3_4h_gt_60) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_10))
+            # 15m & 1h down move, 15m still high, 1d high & overbought
+            & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_35) | (aroonu_14_15m_lt_50) | (aroonu_14_1d_lt_70) | (roc_9_1d_lt_15))
             # 15m & 1h & 4h down move, 1h high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_40) | (rsi_3_4h_gt_60) | (aroonu_14_1h_lt_60))
             # 15m & 1h down move, 1h & 1d high
@@ -27868,6 +28253,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_25) | (aroonu_14_4h_lt_80) | (aroonu_14_1d_lt_100))
             # 15m & 1h down move, 1h still high, 4h high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_25) | (stochrsi_k_1h_lt_40) | (stochrsi_k_4h_lt_60))
+            # 15m & 1h & 4h down move, 4h high
+            & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_30) | (aroonu_14_4h_lt_60))
             # 15m & 1h & 4h & 1d down move, 4h high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_55) | (rsi_3_1d_gt_65) | (stochrsi_k_4h_lt_60))
             # 15m & 1h down move, 15m still high, 1h high
@@ -27879,7 +28266,7 @@ class NostalgiaForInfinityX8(IStrategy):
             # 15m & 1h down move, 1h high, 1d high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_40) | (aroonu_14_1h_lt_60) | (aroonu_14_1d_lt_100))
             # 15m & 1h & 4h down move, 4h high
-            & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_50) | (aroonu_14_4h_lt_80))
+            & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_55) | (aroonu_14_4h_lt_80))
             # 15m & 1h & 4h down move, 1h still high
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_45) | (rsi_3_4h_gt_60) | (stochrsi_k_1h_lt_50))
             # 15m & 1h & 4h down move, 4h high
@@ -27966,6 +28353,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_55) | (aroonu_14_1h_lt_80) | (aroonu_14_4h_lt_100))
             # 15m & 1h down move, 1h & 1d high
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_55) | (aroonu_14_1h_lt_90) | (aroonu_14_1d_lt_90))
+            # 15m & 1h down move, 15m still high, 4h still high
+            & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_55) | (aroonu_14_15m_lt_50) | (stochrsi_k_4h_lt_50))
             # 15m & 1h down move, 15m still high, 1h high
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_60) | (aroonu_14_15m_lt_50) | (aroonu_14_1h_lt_90))
             # 15m & 1h down move, 1h high & overbought
@@ -27994,6 +28383,12 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_25) | (stochrsi_k_15m_lt_20) | (stochrsi_k_1h_lt_80))
             # 15m down move, 15m & 1h still high, 4h high
             & ((rsi_3_15m_gt_25) | (stochrsi_k_15m_lt_30) | (stochrsi_k_1h_lt_50) | (stochrsi_k_4h_lt_70))
+            # 15m down move, 15m still high, 1d high
+            & ((rsi_3_15m_gt_25) | (stochrsi_k_15m_lt_40) | (stochrsi_k_1d_lt_80))
+            # 15m down move, 4h & 1d high
+            & ((rsi_3_15m_gt_25) | (stochrsi_k_4h_lt_90) | (stochrsi_k_1d_lt_70))
+            # 15m down move, 4h high & overbought
+            & ((rsi_3_15m_gt_25) | (stochrsi_k_4h_lt_90) | (roc_9_4h_lt_10))
             # 15m & 1h & 4h down move, 1h high
             & ((rsi_3_15m_gt_30) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_50) | (aroonu_14_1h_lt_60))
             # 15m & 1h down move, 15m & 1h high
@@ -28056,12 +28451,16 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_30) | (aroonu_14_15m_lt_60) | (roc_9_1d_lt_40))
             # 15m down move, 15m high, 1d high & overbought
             & ((rsi_3_15m_gt_30) | (aroonu_14_15m_lt_70) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_20))
+            # 15m down move, 15m high, 1h high
+            & ((rsi_3_15m_gt_30) | (aroonu_14_15m_lt_70) | (stochrsi_k_1h_lt_70))
             # 15m down move, 15m & 1h high
             & ((rsi_3_15m_gt_30) | (aroonu_14_15m_lt_80) | (aroonu_14_1h_lt_100))
             # 15m down move, 15m high, 1d overbought
             & ((rsi_3_15m_gt_30) | (aroonu_14_15m_lt_80) | (roc_9_1d_lt_10))
             # 15m down move, 1h high, 4h high & overbought
             & ((rsi_3_15m_gt_30) | (aroonu_14_1h_lt_70) | (aroonu_14_4h_lt_100) | (roc_9_4h_lt_10))
+            # 15m down move, 15m still high, 1d high
+            & ((rsi_3_15m_gt_30) | (stochrsi_k_15m_lt_40) | (aroonu_14_1d_lt_100))
             # 15m down move, 4h high, 1d overbought
             & ((rsi_3_15m_gt_30) | (aroonu_14_4h_lt_100) | (roc_9_1d_lt_10))
             # 15m down move, 15m still high, 1h high
@@ -28092,12 +28491,16 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_45) | (aroonu_14_15m_lt_60) | (roc_9_1d_gt_neg_10))
             # 15m & 1h down move, 15m & 1d high
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_45) | (aroonu_14_15m_lt_70) | (aroonu_14_1d_lt_90))
+            # 15m & 1h down move, 1h & 1d high
+            & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_45) | (aroonu_14_1h_lt_90) | (aroonu_14_1d_lt_100))
             # 15m & 1h down move, 1h still high, 1d high
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_45) | (stochrsi_k_1h_lt_50) | (stochrsi_k_1d_lt_80))
             # 15m & 1h down move, 15m & 4h high
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_50) | (aroonu_14_15m_lt_70) | (aroonu_14_4h_lt_80))
             # 1`5m & 1h down move, 1h & 4h high
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_50) | (aroonu_14_1h_lt_80) | (aroonu_14_4h_lt_100))
+            # 15m & 1h down move, 4h & 1d high
+            & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_55) | (stochrsi_k_4h_lt_70) | (stochrsi_k_1d_lt_90))
             # 15m & 1h down move, 1h & 4h high
             & ((rsi_3_15m_gt_35) | (rsi_3_1h_gt_60) | (stochrsi_k_1h_lt_80) | (stochrsi_k_4h_lt_80))
             # 15m & 1h down move, 1h still high, 4h high & overbought
@@ -28230,6 +28633,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_50) | (stochrsi_k_15m_lt_60) | (stochrsi_k_1h_lt_90))
             # 15m down move, 15m & 4h high, 1d overbought
             & ((rsi_3_15m_gt_50) | (stochrsi_k_15m_lt_60) | (stochrsi_k_4h_lt_70) | (roc_9_1d_lt_30))
+            # 15m & 1h down move, 15m high, 1h still high
+            & ((rsi_3_15m_gt_50) | (rsi_3_1h_gt_65) | (stochrsi_k_15m_lt_70) | (stochrsi_k_1h_lt_40))
             # 15m & 4h & 1d down move, 15m & 4h high
             & ((rsi_3_15m_gt_50) | (rsi_3_4h_gt_65) | (rsi_3_1d_gt_65) | (aroonu_14_15m_lt_70) | (aroonu_14_4h_lt_70))
             # 15m down move, 4h high, 1d high & overbought
@@ -28344,6 +28749,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_25) | (aroonu_14_1h_lt_60) | (aroonu_14_4h_lt_60) | (stochrsi_k_1d_lt_90))
             # 1h down move, 1h high
             & ((rsi_3_1h_gt_25) | (aroonu_14_1h_lt_90))
+            # 1d down move, 1d still high & overbought
+            & ((rsi_3_1h_gt_25) | (aroonu_14_1d_lt_50) | (roc_9_1d_lt_20))
             # 1h down move, 4h high, 1d high & overbought
             & ((rsi_3_1h_gt_25) | (stochrsi_k_4h_lt_70) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_20))
             # 1h & 4h down move, 1d high & overbought
@@ -28368,6 +28775,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_30) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_50))
             # 1`h down move, 15m still not low enough, 1d high & overbought
             & ((rsi_3_1h_gt_30) | (stochrsi_k_15m_lt_20) | (stochrsi_k_1d_lt_80) | (roc_9_1d_lt_15))
+            # 1h down move, 15m still high, 4h high
+            & ((rsi_3_1h_gt_30) | (aroonu_14_15m_lt_40) | (aroonu_14_4h_lt_70))
             # 1h down move, 1d high & overbought
             & ((rsi_3_1h_gt_30) | (stochrsi_k_1d_lt_80) | (roc_9_1d_lt_50))
             # 1h & 4h down move, 15m still high, 1h still high
@@ -28410,6 +28819,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_45) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_40))
             # 1h & 1d down down move, 15m & 1h still high
             & ((rsi_3_1h_gt_40) | (rsi_3_1d_gt_55) | (stochrsi_k_15m_lt_40) | (stochrsi_k_1d_lt_40))
+            # 1h down move, 1h still high, 4h & 1d high
+            & ((rsi_3_1h_gt_40) | (aroonu_14_1h_lt_40) | (aroonu_14_4h_lt_70) | (aroonu_14_1d_lt_100))
             # 1h down move, 1h & 4h high, 1d overbought
             & ((rsi_3_1h_gt_40) | (aroonu_14_1h_lt_60) | (aroonu_14_4h_lt_100) | (roc_9_1d_lt_10))
             # 1h down move, 1d high & overbought
@@ -28532,6 +28943,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_65) | (rsi_3_4h_lt_90) | (stochrsi_k_15m_lt_80))
             # 1h down move, 15m still high, 4h high, 1d overbought
             & ((rsi_3_1h_gt_65) | (aroonu_14_15m_lt_40) | (aroonu_14_4h_lt_70) | (roc_9_1d_lt_20))
+            # 1h down move, 15m & 1h high
+            & ((rsi_3_1h_gt_65) | (aroonu_14_15m_lt_70) | (aroonu_14_1h_lt_70))
             # 1h down move, 15m & 1d high
             & ((rsi_3_1h_gt_65) | (aroonu_14_15m_lt_70) | (aroonu_14_1d_lt_100))
             # 1h down move, 1h & 4h high & overbought
@@ -28564,6 +28977,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_15) | (rsi_3_1d_gt_45) | (aroonu_14_1d_lt_80))
             # 4h down move, 1d high & overbought
             & ((rsi_3_4h_gt_15) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_10))
+            # 4h down move, 15m & 1d still high
+            & ((rsi_3_4h_gt_15) | (stochrsi_k_15m_lt_40) | (stochrsi_k_1d_lt_40))
             # 4h down move, 1h high, 1d overbought
             & ((rsi_3_4h_gt_15) | (stochrsi_k_1h_lt_60) | (roc_9_1d_lt_10))
             # 4h & 1d down move, 1h high
@@ -28580,6 +28995,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_25) | (rsi_3_1d_gt_65) | (aroonu_14_1d_lt_70) | (roc_9_1d_lt_30))
             # 4h down move, 15m & 1h still high
             & ((rsi_3_4h_gt_25) | (aroonu_14_15m_lt_50) | (aroonu_14_4h_lt_50))
+            # 4h down move, 1d high
+            & ((rsi_3_4h_gt_25) | (aroonu_14_1d_lt_100))
             # 4h & 1d down move, 1h high, 1d overbought
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_45) | (aroonu_14_1h_lt_70) | (roc_9_1d_lt_10))
             # 4h & 1d down move, 15m still high, 1d high
@@ -28592,6 +29009,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_30) | (aroonu_14_4h_lt_60) | (aroonu_14_1d_lt_100))
             # 4h down move, 1d high & overbought
             & ((rsi_3_4h_gt_30) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_100))
+            # 4h down move, 15m & 1d high
+            & ((rsi_3_4h_gt_30) | (stochrsi_k_15m_lt_60) | (stochrsi_k_1d_lt_80))
             # 4h & 1d down move, 1d high
             & ((rsi_3_4h_gt_35) | (rsi_3_1d_gt_35) | (aroonu_14_1d_lt_80))
             # 4h & 1d down move, 15m high
@@ -28684,6 +29103,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_14_15m_lt_50) | (aroonu_14_15m_lt_70) | (aroonu_14_4h_lt_90) | (stochrsi_k_15m_lt_60))
             # 15m still high, 1h high, 1d high & overbought
             & ((rsi_14_15m_lt_50) | (aroonu_14_1h_lt_70) | (aroonu_14_1d_lt_100) | (roc_9_1d_lt_10))
+            # 1h high, 1d high & overbought
+            & ((aroonu_14_1h_lt_70) | (aroonu_14_1d_lt_90) | (roc_9_1d_lt_50))
             # 15m & 1h down move, 1h high
             & ((rsi_3_15m_gt_30) | (rsi_3_1h_gt_50) | (stochrsi_k_1h_lt_70))
             # 15m down move & still high, 1h high
@@ -28800,6 +29221,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((stochrsi_k_15m_lt_50) | (stochrsi_k_1d_lt_90) | (roc_9_1d_lt_200))
             # 15m & 1h high, 1d overbought
             & ((stochrsi_k_15m_lt_60) | (stochrsi_k_1h_lt_70) | (roc_9_1d_lt_30))
+            # 15m & 1h high, 1d overbought
+            & ((stochrsi_k_15m_lt_60) | (stochrsi_k_1h_lt_90) | (roc_9_1d_lt_20))
             # 15m & 4h high, 1d overbought
             & ((stochrsi_k_15m_lt_70) | (stochrsi_k_4h_lt_80) | (roc_9_1d_lt_40))
             # 15m high, 1d high & overbought
@@ -29752,10 +30175,10 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_lt_80) | (stochrsi_k_4h_gt_20))
             # 1h up move, 4h low
             & ((rsi_3_1h_lt_80) | (aroonu_14_4h_gt_10))
-            # 1h up move, 1h still low
-            & ((rsi_3_1h_lt_75) | (stochrsi_k_1h_gt_50))
             # 1h up move, 4h low
             & ((rsi_3_1h_lt_70) | (rsi_14_4h_gt_40))
+            # 1h up move, 1h still low
+            & ((rsi_3_1h_lt_70) | (stochrsi_k_1h_gt_50))
             # 1h up move, 4h low
             & ((rsi_3_1h_lt_70) | (stochrsi_k_4h_gt_40))
             # 1h up move, 1h uptrend
@@ -32082,6 +32505,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_lt_80) | (rsi_3_4h_lt_80) | (aroonu_14_1d_gt_50))
             # 1h & 4h up move, 1d low
             & ((rsi_3_1h_lt_80) | (rsi_3_4h_lt_70) | (stochrsi_k_1d_gt_30))
+            # 1h & 1d up move, 1h uptrend, 4h low
+            & ((rsi_3_1h_lt_80) | (rsi_3_1d_lt_80) | (aroonu_14_1h_lt_100) | (stochrsi_k_4h_gt_40))
             # 1h up move, 1d still low, 1d uptrend
             & ((rsi_3_1h_lt_80) | (aroonu_14_1d_gt_50) | (roc_9_1d_lt_30))
             # 1h up move, 1d low
@@ -33647,6 +34072,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_15m_gt_10) | (aroonu_14_1d_gt_20))
             # 15m & 1d down move, 1h & 1d low
             & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_1h_gt_20) | (aroonu_14_1d_gt_30))
+            # 15m & 1h down move, 15m low, 4h oversold
+            & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_15) | (stochrsi_k_15m_gt_20) | (roc_9_4h_gt_neg_10))
             # 15m & 1d down move, 4h low
             & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_20) | (aroonu_14_4h_gt_10))
             # 15m & 1d down move, 1d downtrend not confirmed, 1h low
@@ -33795,8 +34222,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_20) | (aroonu_14_1h_gt_0) | (aroonu_14_1d_gt_0))
             # 15m down move, 1h & 1d low
             & ((rsi_3_15m_gt_20) | (aroonu_14_1h_gt_20) | (aroonu_14_1d_gt_20))
-            # 15m down move, 4h low, 1d low, 1d oversold
-            & ((rsi_3_15m_gt_20) | (aroonu_14_4h_gt_0) | (stochrsi_k_1d_gt_30) | (roc_9_1d_gt_neg_10))
+            # 15m down move, 4h low, 1d oversold
+            & ((rsi_3_15m_gt_20) | (aroonu_14_4h_gt_10) | (roc_9_1d_gt_neg_10))
             # 15m & 1d down move, 4h & 1d low
             & ((rsi_3_15m_gt_20) | (rsi_3_1d_gt_40) | (stochrsi_k_4h_gt_20) | (stochrsi_k_1d_gt_30))
             # 15m & 1h & 4h down move, 1d low, 1d oversold
@@ -33867,6 +34294,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_25) | (rsi_3_4h_gt_35) | (rsi_3_1d_gt_45) | (stochrsi_k_1h_gt_20) | (stochrsi_k_4h_gt_20))
             # 15m & 4h & 1d down move, 1h & 4h low
             & ((rsi_3_15m_gt_25) | (rsi_3_4h_gt_40) | (rsi_3_1d_gt_40) | (aroonu_14_1h_gt_10) | (aroonu_14_4h_gt_10))
+            # 15m & 1d down move, 15m & 1d low
+            & ((rsi_3_15m_gt_25) | (rsi_3_1d_gt_25) | (aroonu_14_15m_gt_10) | (aroonu_14_1d_gt_20))
             # 15m & 1d down move, 15m & 1h low
             & ((rsi_3_15m_gt_25) | (rsi_3_1d_gt_25) | (aroonu_14_15m_gt_20) | (aroonu_14_1h_gt_20))
             # 15m & 1d down move, 15m low, 4h low
@@ -34119,6 +34548,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_40) | (rsi_3_1d_gt_40) | (aroonu_14_15m_gt_0) | (roc_9_1d_gt_neg_10))
             # 1h & 4h & 1d down move, 1h low, 1d oversold
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_40) | (rsi_3_1d_gt_40) | (aroonu_14_1h_gt_0) | (roc_9_1d_gt_neg_15))
+            # 1h & 4h down move, 1h & 4h low
+            & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_40) | (aroonu_14_1h_gt_20) | (aroonu_14_4h_gt_20))
             # 1h & 4h & 1d down move, 1h & 1d low
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_45) | (rsi_3_1d_gt_45) | (aroonu_14_1h_gt_0) | (aroonu_14_1d_gt_20))
             # 1h & 1d down move, 1h & 1d low
@@ -34205,6 +34636,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_25) | (aroonu_14_4h_gt_10) | (aroond_14_4h_lt_100))
             # 4h down move, 1h low, 1d oversold
             & ((rsi_3_4h_gt_25) | (stochrsi_k_1h_gt_10) | (roc_9_1d_gt_neg_10))
+            # 4h down move, 4h low
+            & ((rsi_3_4h_gt_25) | (stochrsi_k_4h_gt_20))
             # 4h & 1d down move, 15m & 1d low
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_30) | (aroonu_14_15m_gt_10) | (aroonu_14_1d_gt_10))
             # 4h & 1d down move, 1h & 4h & 1d low
@@ -34221,6 +34654,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_30) | (aroonu_14_4h_gt_20) | (roc_9_4h_gt_neg_10))
             # 4h down move, 15m low, 1h downtrend not confirmed, 4h oversold
             & ((rsi_3_4h_gt_30) | (stochrsi_k_15m_gt_20) | (stochrsi_k_1h_lt_80) | (roc_9_4h_gt_neg_10))
+            # 4h down move, 1h & 4h low
+            & ((rsi_3_4h_gt_30) | (stochrsi_k_1h_gt_30) | (stochrsi_k_4h_gt_30))
             # 4h & 1d down move, 4h oversold, 4h low
             & ((rsi_3_4h_gt_35) | (rsi_3_1d_gt_35) | (roc_9_4h_gt_neg_10) | (aroonu_14_4h_gt_0))
             # 4h & 1d down move, 4h & 1d low
@@ -34614,6 +35049,8 @@ class NostalgiaForInfinityX8(IStrategy):
             # 4h up move & uptrend, 1d downtrend
             & ((rsi_3_4h_lt_80) | (aroonu_14_4h_lt_20) | (aroonu_14_1d_gt_30))
             ####################################################################
+            # 15m down move, 1d low, 1d oversold
+            & ((rsi_3_15m_gt_25) | (stochrsi_k_1d_gt_30) | (roc_9_1d_gt_neg_15))
             # 15m & 1d down move, 4h low
             & ((rsi_3_15m_gt_30) | (rsi_3_1d_gt_30) | (stochrsi_k_4h_gt_20))
             # 15m up move, 15m & 1h high, 1d oversold
@@ -34647,9 +35084,9 @@ class NostalgiaForInfinityX8(IStrategy):
             # 1h & 4h up move, 15m uptrend
             & ((rsi_3_1h_lt_90) | (rsi_3_4h_lt_70) | (aroonu_14_15m_lt_80))
             # 1h & 4h up move, 1h uptrend, 4h still low
-            & ((rsi_3_1h_lt_90) | (rsi_3_4h_lt_70) | (aroonu_14_1h_lt_100) | (aroonu_14_4h_gt_50))
-            # 1h & 4h up move, 1h uptrend, 4h still low
             & ((rsi_3_1h_lt_90) | (rsi_3_4h_lt_70) | (aroonu_14_1h_lt_100) | (stochrsi_k_4h_gt_50))
+            # 1h & 4h up move, 1h uptrend, 4h still low
+            & ((rsi_3_1h_lt_90) | (rsi_3_4h_lt_60) | (aroonu_14_1h_lt_100) | (aroonu_14_4h_gt_50))
             # 1h up move, 15m & 1h uptrend, 1d oversold
             & ((rsi_3_1h_lt_90) | (aroonu_14_15m_lt_80) | (aroonu_14_1h_lt_100) | (roc_9_1d_gt_neg_10))
             # 1h up move, 1h low, 4h still low
@@ -34754,6 +35191,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_lt_70) | (aroonu_14_1h_gt_30) | (stochrsi_k_4h_gt_20))
             # 1h down move, 1h uptrend, 1d low, 4h low
             & ((rsi_3_1h_lt_70) | (aroonu_14_1h_lt_80) | (aroonu_14_1d_gt_20) | (stochrsi_k_4h_gt_30))
+            # 1h up move. 1h uptrend, 4h low, 1d downtrend not confirmed
+            & ((rsi_3_1h_lt_70) | (aroonu_14_1h_lt_100) | (aroonu_14_4h_gt_30) | (aroond_14_1d_gt_0))
             # 1h up move, 1h uptrend, 4h low
             & ((rsi_3_1h_lt_70) | (aroonu_14_1h_lt_100) | (stochrsi_k_4h_gt_20))
             # 1h up move, 1h uptrend, 4h low, 1d oversold
@@ -34772,6 +35211,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_lt_70) | (stochrsi_k_4h_gt_40) | (roc_9_1d_gt_neg_20))
             # 1h up move, 1h low, 4h oversold
             & ((rsi_3_1h_lt_60) | (aroonu_14_1h_gt_0) | (roc_9_4h_gt_neg_20))
+            # 1h up move, 1h downtrend not confirmed, 1d low
+            & ((rsi_3_1h_lt_60) | (aroond_14_1h_gt_0) | (aroonu_14_1d_gt_0))
             # 4h down move, 1h & 4h low
             & ((rsi_3_4h_gt_25) | (aroonu_14_1h_gt_0) | (aroonu_14_4h_gt_0))
             # 1d down move, 1d low
@@ -34782,6 +35223,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1d_gt_30) | (aroonu_14_15m_lt_90) | (aroonu_14_1h_lt_80) | (aroonu_14_4h_gt_20))
             # 1d down move, 4h & 1d low
             & ((rsi_3_1d_gt_30) | (aroonu_14_4h_gt_0) | (aroonu_14_1d_gt_0))
+            # 1d down move, 4h low
+            & ((rsi_3_1d_gt_35) | (aroonu_14_4h_gt_0) | (stochrsi_k_4h_gt_20))
             # 1d down move, 4h low, 15m downtrend not confirmed
             & ((rsi_3_1d_gt_35) | (aroonu_14_4h_gt_10) | (aroonu_14_15m_lt_100))
             # 1d down move, 1h & 1d downtrend not confirmed, 4h low
@@ -38571,8 +39014,12 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_10) | (rsi_3_4h_gt_20) | (aroonu_14_4h_gt_10) | (aroonu_14_1d_gt_10))
             # 15m & 4h down move, 4h low
             & ((rsi_3_15m_gt_15) | (rsi_3_4h_gt_15) | (stochrsi_k_4h_gt_10))
+            # 15m & 1d down move, 4h low, 1d low
+            & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_20) | (aroonu_14_4h_gt_30) | (stochrsi_k_1d_gt_30))
             # 15m & 1d down move, 4h low, 1d oversold
             & ((rsi_3_15m_gt_15) | (rsi_3_1d_gt_25) | (aroonu_14_4h_gt_0) | (roc_9_1d_gt_neg_15))
+            # 15m down move, 15m & 4h low
+            & ((rsi_3_15m_gt_15) | (aroonu_14_15m_gt_10) | (aroonu_14_4h_gt_10))
             # 15m & 1h & 4h down move, 15m & 1h low
             & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_35) | (aroonu_14_15m_gt_10) | (aroonu_14_1h_gt_10))
             # 15m & 1h & 4h down move, 1h low, 1d low
@@ -38585,6 +39032,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_20) | (rsi_3_4h_gt_25) | (aroonu_14_1h_gt_30) | (stochrsi_k_4h_lt_70))
             # 15m & 1d down move, 1h low, 4h downtrend not confirmed
             & ((rsi_3_15m_gt_20) | (rsi_3_1d_gt_45) | (aroonu_14_1h_gt_0) | (aroonu_14_4h_lt_60))
+            # 15m & 1h down move, 1h & 4h low
+            & ((rsi_3_15m_gt_20) | (rsi_3_1h_gt_55) | (aroonu_14_1h_gt_10) | (aroonu_14_4h_gt_20))
             # 15m down move, 4h downtrend not confirmed, 1d low, 1d oversold
             & ((rsi_3_15m_gt_20) | (aroonu_14_4h_lt_70) | (aroonu_14_1d_gt_30) | (roc_9_1d_gt_neg_15))
             # 15m down move, 4h downtrend not confirmed, 1d oversold
@@ -38593,12 +39042,16 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_30) | (rsi_3_4h_gt_35) | (aroonu_14_15m_gt_0) | (aroonu_14_1h_gt_20))
             # 15m & 1h down move, 15m & 4h low
             & ((rsi_3_15m_gt_25) | (rsi_3_1h_gt_30) | (stochrsi_k_15m_gt_10) | (stochrsi_k_4h_gt_30))
+            # 15m & 4h down move, 15m & 1d low
+            & ((rsi_3_15m_gt_25) | (rsi_3_4h_gt_30) | (stochrsi_k_15m_gt_20) | (stochrsi_k_1d_gt_30))
             # 15m & 4h down move, 15m & 4h downtrend not confirmed
             & ((rsi_3_15m_gt_25) | (rsi_3_4h_gt_50) | (aroond_14_15m_gt_0) | (aroond_14_4h_gt_0))
             # 15m down move, 15m low, 1h downtrend not confirmed, 1d oversold
             & ((rsi_3_15m_gt_25) | (aroonu_14_15m_gt_20) | (stochrsi_k_1h_lt_60) | (roc_9_1d_gt_neg_10))
             # 15m down move, 1h low, 1d low, 1d downtrend
             & ((rsi_3_15m_gt_25) | (aroonu_14_1h_gt_0) | (stochrsi_k_1d_gt_10) | (roc_9_1d_gt_neg_15))
+            # 15m down move, 1h low, 15m still low, 1d oversold
+            & ((rsi_3_15m_gt_25) | (aroonu_14_1h_gt_10) | (stochrsi_k_15m_gt_40) | (roc_9_1d_gt_neg_10))
             # 15m & 1h & 1d down move, 1h & 4h low
             & ((rsi_3_15m_gt_30) | (rsi_3_1h_gt_30) | (rsi_3_1d_gt_30) | (aroonu_14_1h_gt_0) | (aroonu_14_4h_gt_10))
             # 15m & 1h & 1d down move, 1d low, 1h low
@@ -38655,6 +39108,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_30) | (aroonu_14_15m_gt_0) | (aroonu_14_1h_gt_10) | (aroond_14_1h_lt_100))
             # 1h & 4h down move, 15m low, 4h downtrend not confirmed
             & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_40) | (aroonu_14_15m_gt_0) | (stochrsi_k_4h_lt_80))
+            # 1h & 4h down move, 4h low, 1d downtrend not confirmed
+            & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_40) | (aroonu_14_4h_gt_20) | (aroonu_14_1d_lt_70))
             # 1h down move, 15m & 1d low, 4h downtrend not confirmed
             & ((rsi_3_1h_gt_40) | (aroonu_14_15m_gt_10) | (aroonu_14_1d_gt_0) | (stochrsi_k_4h_lt_80))
             # 1h down move, 4h & 1d low, 1h downtrend not confirmed
@@ -38669,6 +39124,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_20) | (aroonu_14_15m_gt_0) | (aroonu_14_1h_gt_20) | (aroonu_14_1d_gt_20))
             # 4h down move, 1h low & oversold, 1d oversold
             & ((rsi_3_4h_gt_20) | (aroonu_14_1h_gt_0) | (aroond_14_1h_lt_100) | (roc_9_1d_gt_neg_10))
+            # 4h down move, 4h & 1d low, 1d oversold
+            & ((rsi_3_4h_gt_20) | (aroonu_14_4h_gt_0) | (aroonu_14_1d_gt_10) | (roc_9_1d_gt_neg_10))
             # 4h down move, 1d low, 1d oversold
             & ((rsi_3_4h_gt_20) | (stochrsi_k_1d_gt_20) | (roc_9_1d_gt_neg_20))
             # 4h & 1d down move, 1h & 4h low
@@ -38683,6 +39140,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_45) | (aroonu_14_15m_gt_20) | (aroonu_14_4h_lt_80))
             # 1d down move, 1h & 4h low
             & ((rsi_3_1d_gt_3) | (aroonu_14_1h_gt_10) | (aroonu_14_4h_gt_20))
+            # 1d down move, 4h low, 1d oversold
+            & ((rsi_3_1d_gt_5) | (aroonu_14_4h_gt_0) | (roc_9_1d_gt_neg_15))
             # 1d down move, 4h low, 15m low
             & ((rsi_3_1d_gt_10) | (aroonu_14_4h_gt_10) | (stochrsi_k_15m_gt_20))
             # 1d down move, 4h & 1d low, 1d oversold
@@ -38711,6 +39170,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1d_gt_35) | (aroonu_14_15m_gt_20) | (aroonu_14_1h_gt_20) | (aroonu_14_4h_lt_70))
             # 1d down move, 15m & 4h low, 1h downtrend not confirmed
             & ((rsi_3_1d_gt_25) | (aroonu_14_15m_gt_20) | (aroonu_14_4h_gt_20) | (stochrsi_k_1h_lt_70))
+            # 1h & 4h low, 1h low, 1d oversold
+            & ((aroonu_14_1h_gt_20) | (aroonu_14_4h_gt_20) | (stochrsi_k_1h_gt_20) | (roc_9_1d_gt_neg_15))
           )
 
           # Logic
@@ -44048,7 +44509,9 @@ class NostalgiaForInfinityX8(IStrategy):
     if is_rebuy_mode:
       slice_amount /= self.rebuy_mode_stake_multiplier
     # not reached the max allowed stake for all grinds
-    is_not_trade_max_stake = (current_stake_amount < (slice_amount * self.grinding_v2_max_stake)) and (
+    grind_cap = slice_amount * self.grinding_v2_max_stake
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake = (current_stake_amount < grind_cap) and (
       num_open_grinds_and_buybacks < self.grinding_v2_max_grinds_and_buybacks
     )
     slice_profit_lt_neg_0_06 = slice_profit < -0.06
@@ -44423,7 +44886,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -44545,7 +45009,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -44667,7 +45132,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -44816,7 +45282,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -44953,7 +45420,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -45092,7 +45560,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "buyback-entry",
@@ -45245,7 +45714,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "buyback-entry",
@@ -45398,7 +45868,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is None:
         return None
       send_msg(
         notification_msg(
@@ -46532,8 +47003,12 @@ class NostalgiaForInfinityX8(IStrategy):
     )
 
     # not reached the max allowed stake for all grinds
-    is_not_trade_max_stake_v3 = current_stake_amount < (slice_amount * self.system_v3_max_stake)
-    is_not_trade_max_stake_v3_1 = current_stake_amount < (slice_amount * self.system_v3_1_max_stake)
+    grind_cap = slice_amount * self.system_v3_max_stake
+    rebuy_cap = slice_amount * self.system_v3_1_max_stake
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    rebuy_room = (rebuy_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake_v3 = current_stake_amount < grind_cap
+    is_not_trade_max_stake_v3_1 = current_stake_amount < rebuy_cap
 
     grind_1_cluster_max_profit_stake = trade.get_custom_data(key="grind_1_cluster_max_profit_stake") or 0.0
     grind_1_cluster_max_profit_rate = trade.get_custom_data(key="grind_1_cluster_max_profit_rate") or 0.0
@@ -46805,7 +47280,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -46919,7 +47395,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -47033,7 +47510,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -47163,7 +47641,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -47296,7 +47775,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -47436,7 +47916,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is None:
         return None
       if send_notifications:
         send_msg(
@@ -47580,7 +48061,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * rebuy_stakes[rebuy_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, rebuy_room)
+      if buy_amount is None:
         return None
       if send_notifications:
         send_msg(
@@ -48505,6 +48987,7 @@ class NostalgiaForInfinityX8(IStrategy):
     self._grind_entry_tag = ""
 
     is_backtest = self.is_backtest_mode()
+    near_liquidation = is_futures_mode and len(trade.orders) >= 4 and self._liquidation_grind_zone(trade, current_rate)
     # we already waiting for an order to get filled
     if trade.has_open_orders:
       return None
@@ -48547,14 +49030,15 @@ class NostalgiaForInfinityX8(IStrategy):
     if partial_exit is not None and partial_exit.safe_remaining > 0.0:
       partial_exit_tag = partial_exit.ft_order_tag or ""
       if self.is_system_v4_1(trade) and partial_exit_tag.startswith("grind_"):
-        quantity = min(partial_exit.safe_remaining, trade_amount)
+        quantity = min(self._exit_remainder(trade, partial_exit), trade_amount)
         stake = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
         return (-stake, partial_exit_tag) if stake > 0.0 else None
       partial_tag = partial_exit_tag.partition(" ")[0]
       if grind_mode_stake is not None and partial_tag in ("grind_initial_exit", "grind_initial_derisk"):
-        quantity = partial_exit.safe_remaining
-        remaining_stake = (trade_amount - quantity) * exit_rate / trade_leverage
-        if quantity * exit_rate / trade_leverage > min_stake and remaining_stake >= min_stake * 1.55:
+        quantity = self._exit_remainder(trade, partial_exit)
+        if quantity * exit_rate / trade_leverage > min_stake and self._has_exit_reserve(
+          trade, quantity, exit_rate, min_stake
+        ):
           stake = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
           if 0.0 < stake < trade_stake_amount:
             return -stake, partial_exit_tag
@@ -48577,14 +49061,8 @@ class NostalgiaForInfinityX8(IStrategy):
         "buyback_1_derisk",
         "partial_exit",
       ):
-        partial_exit_amount = min(partial_exit.safe_remaining, trade_amount)
-        exit_amount = partial_exit_amount * exit_rate / trade_leverage
-        ft_exit_amount = partial_exit_amount * trade_stake_amount / trade_amount
-        remaining_stake = (trade_amount - partial_exit_amount) * exit_rate / trade_leverage
-        partial_exit_min_stake = min_stake or 0.0
-        if exit_amount > partial_exit_min_stake and (
-          remaining_stake == 0.0 or remaining_stake >= partial_exit_min_stake * 1.55
-        ):
+        ft_exit_amount = self._v4_retry_stake(trade, partial_exit, exit_rate, min_stake)
+        if ft_exit_amount > 0.0:
           return -ft_exit_amount, partial_exit_tag
         # Do not clip or enlarge the recovery; leave other position management reachable.
 
@@ -49233,9 +49711,9 @@ class NostalgiaForInfinityX8(IStrategy):
         and is_futures_mode
         and (trade.liquidation_price is not None)
         and (trade.liquidation_price > 0.0)
-        and (trade.liquidation_price < current_rate < trade.liquidation_price * 1.20)
+        and (trade.liquidation_price < current_rate < trade.liquidation_price * 1.05)
         and (slice_profit_entry < -self.system_v4_grind_5_liquidation_rescue_threshold)
-        and (num_open_grinds_and_buybacks <= 1)
+        and (num_open_grinds_and_buybacks <= 5)
         and (
           trade_stake_amount + max(grind_slice * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
           <= grind_slice * self.system_v4_grind_5_liquidation_rescue_max_stake / trade_leverage
@@ -49318,11 +49796,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and profit_stake < slice_amount * derisk_1_threshold / trade_leverage
       and not derisk_hold()
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_1_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_1_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -49353,11 +49831,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and profit_stake < slice_amount * derisk_2_threshold / trade_leverage
       and not derisk_hold()
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_2_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_2_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -49386,11 +49864,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and not is_rebuy_mode
       and (force_derisk_3 or (profit_stake < slice_amount * derisk_3_threshold / trade_leverage and not derisk_hold()))
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_3_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_3_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -49420,11 +49898,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and not is_rebuy_mode
       and profit_stake < (slice_amount * derisk_4_threshold / trade_leverage)
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_4_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_4_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -49444,6 +49922,27 @@ class NostalgiaForInfinityX8(IStrategy):
         )
         return -ft_sell_amount, "derisk_level_4"
 
+    if (
+      near_liquidation
+      and is_system_v4
+      and derisk_enable
+      and not is_rebuy_mode
+      and profit_stake < 0.0
+      and trade_stake_amount > 0.80 * (grind_slice / trade_leverage)
+    ):
+      reduction = self._liquidation_grind_derisk(
+        trade,
+        current_time,
+        exit_rate,
+        min_stake,
+        profit_stake,
+        profit_ratio,
+        filled_exits,
+        (grind_1_orders, grind_2_orders, grind_3_orders, grind_4_orders, grind_5_orders),
+      )
+      if reduction is not None:
+        return reduction
+
     # Treat the 120 initial fill as grind 1 for exits only, not for add counts, spacing or average price.
     if initial_amount > 0.0 and has_order_tags:
       first_entry = filled_entries[0]
@@ -49457,10 +49956,16 @@ class NostalgiaForInfinityX8(IStrategy):
         initial_tag = "grind_initial_derisk"
 
       if initial_tag:
-        reserve = min_stake * 1.55 * trade_leverage / exit_rate
-        quantity = min(initial_amount, trade_amount - reserve)
-        sell_amount = quantity * exit_rate / trade_leverage
-        ft_sell_amount = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
+        if is_futures_mode:
+          sell_amount, ft_sell_amount = self._v4_reduction(trade, initial_amount, exit_rate, min_stake)
+          if sell_amount > min_stake and ft_sell_amount == 0.0:
+            return None
+          quantity = sell_amount * trade_leverage / exit_rate
+        else:
+          reserve = min_stake * 1.55 * trade_leverage / exit_rate
+          quantity = min(initial_amount, trade_amount - reserve)
+          sell_amount = quantity * exit_rate / trade_leverage
+          ft_sell_amount = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
         if sell_amount > min_stake and 0.0 < ft_sell_amount < trade_stake_amount:
           if send_notifications:
             send_msg(
@@ -49492,15 +49997,14 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_amount = sum(order.safe_filled for order in selected_orders)
       if not is_futures_mode and any(order.safe_fee_base for order in selected_orders):
         grind_amount = sum(order.safe_amount_after_fee for order in selected_orders)
-      sell_amount = grind_amount * exit_rate / trade_leverage
+      grind_amount = self._v4_grind_quantity(trade, selected_orders, grind_amount)
       if is_system_v4_1:
+        sell_amount = grind_amount * exit_rate / trade_leverage
         ft_amount = self._grind_first_reduction(trade, grind_amount, exit_rate, min_stake)
-        return selected_orders, grind_amount, sell_amount, ft_amount
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
+      else:
         # Unlike short, long keeps native clipping into the quote reserve for a selected subset too.
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
-      return selected_orders, grind_amount, sell_amount, ft_amount if sell_amount > min_stake else 0.0
+        sell_amount, ft_amount = self._v4_reduction(trade, grind_amount, exit_rate, min_stake)
+      return selected_orders, grind_amount, sell_amount, ft_amount
 
     # Grinding 1
 
@@ -49525,7 +50029,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(grind_slice * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, grind_slice, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49591,7 +50098,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_1_use_derisk
       and (grind_1_sub_grind_count > 0)
-      and (((exit_rate - grind_1_current_open_rate) / grind_1_current_open_rate) < grind_1_derisk_grinds)
+      and self._grind_derisk_move(
+        grind_1_orders, exit_rate, grind_1_current_grind_profit_rate, self.system_v4_grind_derisk_mode
+      )
+      < grind_1_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_1_use_derisk
@@ -49603,13 +50113,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_1_orders, grind_1_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_1_current_open_rate > 0.0:
-          grind_profit = (
-            ((exit_rate - grind_1_current_open_rate) / grind_1_current_open_rate)
-            if grind_1_is_exit_found
-            else profit_ratio
-          )
+        if self.system_v4_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = grind_1_current_grind_profit_rate if grind_1_is_exit_found else profit_ratio
+          grind_profit_stake = grind_1_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49621,13 +50129,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_1_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_1_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_1_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_1_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_1_derisk"
         for grind_entry in grind_orders:
@@ -49660,7 +50168,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(grind_slice * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, grind_slice, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49726,7 +50237,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_2_use_derisk
       and (grind_2_sub_grind_count > 0)
-      and (((exit_rate - grind_2_current_open_rate) / grind_2_current_open_rate) < grind_2_derisk_grinds)
+      and self._grind_derisk_move(
+        grind_2_orders, exit_rate, grind_2_current_grind_profit_rate, self.system_v4_grind_derisk_mode
+      )
+      < grind_2_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_2_use_derisk
@@ -49738,13 +50252,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_2_orders, grind_2_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_2_current_open_rate > 0.0:
-          grind_profit = (
-            ((exit_rate - grind_2_current_open_rate) / grind_2_current_open_rate)
-            if grind_2_is_exit_found
-            else profit_ratio
-          )
+        if self.system_v4_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = grind_2_current_grind_profit_rate if grind_2_is_exit_found else profit_ratio
+          grind_profit_stake = grind_2_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49756,13 +50268,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_2_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_2_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_2_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_2_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_2_derisk"
         for grind_entry in grind_orders:
@@ -49795,7 +50307,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(grind_slice * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, grind_slice, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49861,7 +50376,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_3_use_derisk
       and (grind_3_sub_grind_count > 0)
-      and (((exit_rate - grind_3_current_open_rate) / grind_3_current_open_rate) < grind_3_derisk_grinds)
+      and self._grind_derisk_move(
+        grind_3_orders, exit_rate, grind_3_current_grind_profit_rate, self.system_v4_grind_derisk_mode
+      )
+      < grind_3_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_3_use_derisk
@@ -49873,13 +50391,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_3_orders, grind_3_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_3_current_open_rate > 0.0:
-          grind_profit = (
-            ((exit_rate - grind_3_current_open_rate) / grind_3_current_open_rate)
-            if grind_3_is_exit_found
-            else profit_ratio
-          )
+        if self.system_v4_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = grind_3_current_grind_profit_rate if grind_3_is_exit_found else profit_ratio
+          grind_profit_stake = grind_3_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49891,13 +50407,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_3_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_3_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_3_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_3_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_3_derisk"
         for grind_entry in grind_orders:
@@ -49932,7 +50448,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(grind_slice * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, grind_slice, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -49998,7 +50517,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_4_use_derisk
       and (grind_4_sub_grind_count > 0)
-      and (((exit_rate - grind_4_current_open_rate) / grind_4_current_open_rate) < grind_4_derisk_grinds)
+      and self._grind_derisk_move(
+        grind_4_orders, exit_rate, grind_4_current_grind_profit_rate, self.system_v4_grind_derisk_mode
+      )
+      < grind_4_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_4_use_derisk
@@ -50010,13 +50532,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_4_orders, grind_4_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_4_current_open_rate > 0.0:
-          grind_profit = (
-            ((exit_rate - grind_4_current_open_rate) / grind_4_current_open_rate)
-            if grind_4_is_exit_found
-            else profit_ratio
-          )
+        if self.system_v4_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = grind_4_current_grind_profit_rate if grind_4_is_exit_found else profit_ratio
+          grind_profit_stake = grind_4_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -50028,13 +50548,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_4_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_4_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_4_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_4_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_4_derisk"
         for grind_entry in grind_orders:
@@ -50071,7 +50591,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(grind_slice * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, grind_slice, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -50137,7 +50660,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_5_use_derisk
       and (grind_5_sub_grind_count > 0)
-      and (((exit_rate - grind_5_current_open_rate) / grind_5_current_open_rate) < grind_5_derisk_grinds)
+      and self._grind_derisk_move(
+        grind_5_orders, exit_rate, grind_5_current_grind_profit_rate, self.system_v4_grind_derisk_mode
+      )
+      < grind_5_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_5_use_derisk
@@ -50149,13 +50675,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_5_orders, grind_5_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_5_current_open_rate > 0.0:
-          grind_profit = (
-            ((exit_rate - grind_5_current_open_rate) / grind_5_current_open_rate)
-            if grind_5_is_exit_found
-            else profit_ratio
-          )
+        if self.system_v4_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = grind_5_current_grind_profit_rate if grind_5_is_exit_found else profit_ratio
+          grind_profit_stake = grind_5_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -50167,13 +50691,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_5_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_5_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_5_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_5_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_5_derisk"
         for grind_entry in grind_orders:
@@ -50223,7 +50747,13 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      grind_room = (
+        max_stake
+        if is_system_v4_1
+        else (grind_slice * self.system_v4_max_stake - current_stake_amount) / trade_leverage
+      )
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is None:
         return None
       if send_notifications:
         send_msg(
@@ -50521,6 +51051,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h > 25.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h < 60.0))
       and ((last_stochrsi_k_1h < 60.0) or (last_roc_9_1d > -40.0))
+      and ((last_stochrsi_k_1h < 70.0) or (last_roc_9_4h < 10.0) or (last_roc_9_1d < 15.0))
+      and ((last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -50.0))
       and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -10.0))
     ):
       self._grind_entry_tag = "g3"
@@ -50539,6 +51071,8 @@ class NostalgiaForInfinityX8(IStrategy):
       # and (last_close > (last_close_max_48 * 0.90))
       and (last_close < (last_ema_26 * 0.970))
       and (last_close < (last_bbl_20 * 0.999))
+      and ((last_rsi_3_1h > 20.0) or (last_stochrsi_k_15m < 80.0))
+      and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_1d < 50.0))
       and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_stochrsi_k_1h < 60.0) or (last_roc_9_1d > -40.0))
     ):
@@ -50593,6 +51127,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close < (last_low_min_24_4h * 1.50))
       and (last_bbands_20_1h > 12.0)
       and (last_close_max_48 >= (last_close * 1.10))
+      and ((last_aroonu_14_1h < 70.0) or (last_roc_9_1d > -50.0))
     ):
       self._grind_entry_tag = "g7"
       return True
@@ -50621,6 +51156,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_stochrsi_k < 50.0)
       and (last_close < (last_close_max_48 * 0.90))
       and (last_close > (last_close_min_12 * 1.03))
+      and ((last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -60.0))
     ):
       self._grind_entry_tag = "g9"
       return True
@@ -50630,6 +51166,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_3_15m > 20.0)
       and (last_stochrsi_k < 20.0)
       and (last_rsi_14 < (last_rsi_14_1h - 45.0))
+      and ((last_stochrsi_k_1h < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_1h < 10.0))
     ):
       self._grind_entry_tag = "g10"
       return True
@@ -50641,7 +51179,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_cmf_20 > 0.0)
       and (last_close < (last_sma_30 * 0.965))
       and (last_close < (last_bbl_20 * 1.000))
+      and ((last_rsi_3_1h > 15.0) or (last_rsi_3_4h > 15.0) or (last_aroonu_14_4h < 60.0))
       and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -50.0))
     ):
       self._grind_entry_tag = "g11"
       return True
@@ -50675,6 +51215,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_4h < 100.0))
       and ((last_rsi_3_4h > 40.0) or (last_roc_9_4h < 30.0))
       and ((last_aroonu_14_1h < 80.0) or (last_roc_9_1d > -15.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
     ):
       self._grind_entry_tag = "g13"
       return True
@@ -50688,11 +51229,25 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_sma_9 > last_sma_21)
       and (last_ema_12_4h > last_ema_200_4h)
       and (last_close > (last_close_max_48 * 0.90))
+      and ((last_rsi_3_1h > 5.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_4h < 90.0))
       and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_1h < 70.0))
+      and ((last_rsi_3_1h > 35.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_rsi_3_1h > 40.0) or (last_rsi_3_4h > 50.0) or (last_stochrsi_k_15m < 50.0))
       and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1h < 80.0))
+      and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 90.0))
       and ((last_rsi_3_1h > 55.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_rsi_3_4h > 10.0) or (last_aroonu_14_1d < 70.0))
+      and ((last_rsi_3_4h > 25.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_rsi_3_4h > 30.0) or (last_rsi_3_1d > 30.0) or (last_aroonu_14_1d < 70.0))
       and ((last_rsi_3_4h > 30.0) or (last_aroonu_14_1d < 100.0))
+      and ((last_rsi_3_4h > 35.0) or (last_aroonu_14_4h < 90.0) or (last_roc_9_1d < 20.0))
+      and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1h < 60.0))
       and ((last_rsi_3_1d > 25.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_rsi_3_1d > 30.0) or (last_aroonu_14_1h < 90.0))
+      and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_4h < 100.0))
+      and ((last_aroonu_14_1h < 80.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 90.0))
     ):
       self._grind_entry_tag = "g14"
@@ -50708,8 +51263,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_stochrsi_k < 30.0)
       and (last_stochrsi_k_15m < 30.0)
       and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_rsi_3_4h > 20.0) or (last_rsi_3_1d > 20.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -50.0))
     ):
       self._grind_entry_tag = "g15"
       return True
@@ -50750,6 +51307,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_14 < 40.0)
       and (last_close < (last_ema_26 * 0.970))
       and (last_close < (last_bbl_20 * 0.999))
+      and ((last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -50.0))
+      and ((last_stochrsi_k_4h < 80.0) or (last_roc_9_1d > -35.0))
     ):
       self._grind_entry_tag = "g18"
       return True
@@ -50782,14 +51341,17 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h > 25.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_rsi_3_1h > 30.0) or (last_aroonu_14_4h < 80.0))
       and ((last_rsi_3_1h > 30.0) or (last_roc_9_4h < 30.0) or (last_roc_9_1d < 30.0))
+      and ((last_rsi_3_1h > 40.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_1h > 50.0) or (last_roc_9_1d < 60.0))
       and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_4h < 90.0))
       and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_4h < 100.0))
       and ((last_rsi_3_4h > 60.0) or (last_roc_9_4h < 40.0))
       and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_1d < 100.0))
+      and ((last_aroonu_14_4h < 90.0) or (last_aroonu_14_1d < 100.0) or (last_roc_9_1d < 35.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1d < 80.0))
       and ((last_aroonu_14_4h < 100.0) or (last_aroonu_14_1d < 100.0))
       and ((last_stochrsi_k_1h < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_stochrsi_k_4h < 70.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 30.0))
       and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_4h < 30.0))
     ):
       self._grind_entry_tag = "g20"
@@ -50801,6 +51363,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_14 < 35.0)
       and (last_aroonu_14_15m < 50.0)
       and (last_close < (last_ema_20 * 0.955))
+      and ((last_rsi_3_4h > 10.0) or (last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -30.0))
     ):
       self._grind_entry_tag = "g21"
       return True
@@ -50837,7 +51400,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h > 40.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_1d < 70.0))
       and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1h < 60.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_1h > 45.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_1h < 80.0))
+      and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 60.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h < 50.0) or (last_stochrsi_k_1d < 50.0))
       and ((last_rsi_3_4h > 40.0) or (last_stochrsi_k_15m < 70.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_4h > 40.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_15m < 90.0) or (last_roc_9_1d > -10.0))
@@ -50860,17 +51425,27 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_15m < 70.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_1d > 65.0) or (last_aroonu_14_1h < 70.0) or (last_aroonu_14_1d < 90.0))
       and ((last_aroonu_14_15m < 70.0) or (last_aroonu_14_1h < 100.0))
+      and ((last_aroonu_14_15m < 70.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_aroonu_14_15m < 80.0) or (last_stochrsi_k_15m < 80.0))
       and ((last_aroonu_14_15m < 90.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1h < 60.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_1h < 70.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_1h < 80.0) or (last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_aroonu_14_1h < 90.0) or (last_roc_9_1d > -20.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1d < 80.0))
       and ((last_aroonu_14_1h < 50.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_1d < 15.0))
+      and ((last_aroonu_14_1d < 60.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1d < 80.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_stochrsi_k_1h < 50.0) or (last_roc_9_1d > -40.0))
+      and ((last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_4h < 60.0) or (last_roc_9_1d > -20.0))
+      and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 80.0))
       and ((last_stochrsi_k_1h < 80.0) or (last_roc_9_1d < 15.0))
+      and ((last_stochrsi_k_4h < 70.0) or (last_roc_9_1d > -20.0))
       and ((last_stochrsi_k_4h < 80.0) or (last_roc_9_4h < 10.0) or (last_roc_9_1d > -15.0))
+      and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -10.0))
       and ((last_roc_9_1d > -20.0) or (last_aroonu_14_4h < 100.0))
       and ((last_roc_9_1d > -20.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_roc_9_1d > -30.0) or (last_stochrsi_k_1h < 90.0))
@@ -50908,8 +51483,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_1d > 55.0) or (last_aroonu_14_15m < 100.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_aroonu_14_15m < 60.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 60.0))
+      and ((last_aroonu_14_15m < 70.0) or (last_aroonu_14_1h < 100.0) or (last_roc_9_1d > -15.0))
       and ((last_aroonu_14_15m < 80.0) or (last_aroonu_14_1h < 100.0) or (last_roc_9_1d < 10.0))
       and ((last_aroonu_14_15m < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_15m < 90.0) or (last_roc_9_1d < 25.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_1h < 100.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_4h < 100.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_1d < 20.0))
@@ -50917,13 +51494,16 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_15m < 90.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_1d < 90.0))
       and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_4h < 100.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_aroonu_14_1h < 100.0) or (last_aroonu_14_4h < 100.0))
       and ((last_aroonu_14_4h < 70.0) or (last_aroonu_14_1d < 100.0) or (last_roc_9_4h < 10.0))
       and ((last_aroonu_14_4h < 70.0) or (last_roc_9_1d < 50.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_aroonu_14_1d < 100.0) or (last_stochrsi_k_15m < 90.0))
+      and ((last_aroonu_14_4h < 100.0) or (last_roc_9_1d < 30.0))
       and ((last_stochrsi_k_15m < 80.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_stochrsi_k_15m < 90.0) or (last_aroonu_14_1h < 100.0))
       and ((last_stochrsi_k_15m < 90.0) or (last_aroonu_14_4h < 90.0))
@@ -50954,48 +51534,78 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_15m > 40.0) or (last_stochrsi_k_15m < 70.0))
       and ((last_rsi_3_1h > 10.0) or (last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_1h > 10.0) or (last_aroonu_14_1h < 60.0))
+      and ((last_rsi_3_1h > 15.0) or (last_rsi_3_4h > 30.0) or (last_roc_9_1d < 5.0))
+      and ((last_rsi_3_1h > 15.0) or (last_rsi_3_4h > 60.0) or (last_aroonu_14_1h < 40.0))
       and ((last_rsi_3_1h > 15.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_1h > 20.0) or (last_rsi_3_4h > 65.0) or (last_stochrsi_k_4h < 60.0))
+      and ((last_rsi_3_1h > 20.0) or (last_aroonu_14_15m < 60.0))
       and ((last_rsi_3_1h > 20.0) or (last_aroonu_14_4h < 80.0))
+      and ((last_rsi_3_1h > 20.0) or (last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_1h > 25.0) or (last_rsi_3_4h > 45.0) or (last_stochrsi_k_4h < 50.0))
-      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_1h < 70.0))
+      and ((last_rsi_3_1h > 25.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_4h < 60.0))
       and ((last_rsi_3_1h > 25.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_1d < 70.0))
-      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_1h < 80.0))
+      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_1h < 60.0) or (last_stochrsi_k_1h < 60.0))
+      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_1h < 70.0))
+      and ((last_rsi_3_1h > 25.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1h < 40.0))
       and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 30.0) or (last_rsi_3_1d > 60.0) or (last_stochrsi_k_1d < 50.0))
+      and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 30.0) or (last_aroonu_14_4h < 50.0))
+      and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 50.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 60.0) or (last_aroonu_14_1d < 70.0))
       and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 60.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_1h > 30.0) or (last_aroonu_14_1h < 70.0) or (last_stochrsi_k_4h < 60.0))
+      and ((last_rsi_3_1h > 30.0) or (last_aroonu_14_4h < 60.0) or (last_stochrsi_k_1h < 50.0))
       and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 10.0))
-      and ((last_rsi_3_1h > 35.0) or (last_rsi_3_4h > 45.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_rsi_3_1h > 35.0) or (last_rsi_3_4h > 45.0) or (last_stochrsi_k_4h < 50.0))
+      and ((last_rsi_3_1h > 35.0) or (last_aroonu_14_1h < 50.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_1h > 35.0) or (last_aroonu_14_1h < 60.0) or (last_aroonu_14_1d < 100.0))
       and ((last_rsi_3_1h > 35.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 20.0))
       and ((last_rsi_3_1h > 40.0) or (last_rsi_3_4h > 40.0) or (last_aroonu_14_1d < 90.0))
+      and ((last_rsi_3_1h > 40.0) or (last_rsi_3_4h > 55.0) or (last_aroonu_14_1h < 70.0))
       and ((last_rsi_3_1h > 40.0) or (last_rsi_3_4h > 65.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 40.0) or (last_rsi_3_1d > 60.0) or (last_aroonu_14_1d < 100.0))
       and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_15m < 70.0))
+      and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1h < 60.0) or (last_aroonu_14_1d < 60.0))
       and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1h < 100.0))
       and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_4h < 100.0))
-      and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1d < 100.0) or (last_roc_9_1d < 20.0))
-      and ((last_rsi_3_1h > 40.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 50.0))
+      and ((last_rsi_3_1h > 40.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 15.0))
+      and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 45.0) or (last_aroonu_14_1d < 80.0))
+      and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 60.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1d < 70.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_1h > 35.0) or (last_rsi_3_4h > 50.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 40.0) or (last_rsi_3_4h > 55.0) or (last_aroonu_14_4h < 90.0))
       and ((last_rsi_3_1h > 45.0) or (last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_4h < 50.0))
       and ((last_rsi_3_1h > 45.0) or (last_rsi_3_4h > 45.0) or (last_aroonu_14_4h < 60.0))
+      and ((last_rsi_3_1h > 45.0) or (last_rsi_3_4h > 55.0) or (last_aroonu_14_1h < 50.0))
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 90.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_4h < 80.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1d < 80.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_4h < 60.0))
       and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_rsi_3_1h > 50.0) or (last_rsi_3_4h > 50.0) or (last_aroonu_14_15m < 50.0))
+      and ((last_rsi_3_1h > 50.0) or (last_rsi_3_4h > 55.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_1h > 50.0) or (last_rsi_3_4h > 55.0) or (last_stochrsi_k_1h < 50.0))
       and ((last_rsi_3_1h > 50.0) or (last_rsi_3_4h > 55.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_1h > 50.0) or (last_rsi_3_1d > 50.0) or (last_aroonu_14_4h < 80.0))
+      and ((last_rsi_3_1h > 50.0) or (last_rsi_3_1d > 50.0) or (last_stochrsi_k_4h < 50.0))
       and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_1h < 60.0) or (last_aroonu_14_1d < 90.0))
+      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 60.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_1h < 70.0) or (last_aroonu_14_1d < 70.0))
-      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 80.0) or (last_aroonu_14_1d < 100.0))
+      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_1h < 80.0) or (last_stochrsi_k_4h < 70.0))
-      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 90.0))
-      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 80.0) or (last_aroonu_14_1d < 100.0))
+      and ((last_rsi_3_1h > 50.0) or (last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_4h < 60.0))
+      and ((last_rsi_3_1h > 50.0) or (last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_1h > 50.0) or (last_stochrsi_k_4h < 60.0) or (last_stochrsi_k_1d < 70.0))
+      and ((last_rsi_3_1h > 50.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 40.0))
       and ((last_rsi_3_1h > 55.0) or (last_rsi_3_4h > 55.0) or (last_stochrsi_k_15m < 70.0))
+      and ((last_rsi_3_1h > 55.0) or (last_rsi_3_4h > 55.0) or (last_aroonu_14_4h < 80.0))
       and ((last_rsi_3_1h > 55.0) or (last_aroonu_14_1h < 50.0) or (last_aroonu_14_4h < 80.0))
+      and ((last_rsi_3_1h > 55.0) or (last_aroonu_14_4h < 60.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 55.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_1h > 55.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_1d < 50.0))
       and ((last_rsi_3_1h > 55.0) or (last_stochrsi_k_4h < 90.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_1h > 60.0) or (last_rsi_3_4h > 60.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_rsi_3_1h > 60.0) or (last_aroonu_14_15m < 60.0) or (last_stochrsi_k_1h < 60.0))
       and ((last_rsi_3_1h > 60.0) or (last_aroonu_14_15m < 70.0) or (last_aroonu_14_4h < 80.0))
       and ((last_rsi_3_1h > 60.0) or (last_aroonu_14_1h < 50.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_rsi_3_1h > 60.0) or (last_aroonu_14_1h < 100.0))
@@ -51005,43 +51615,78 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h > 65.0) or (last_aroonu_14_1h < 70.0) or (last_aroonu_14_1d < 90.0))
       and ((last_rsi_3_1h > 65.0) or (last_aroonu_14_1h < 70.0) or (last_stochrsi_k_15m < 70.0))
       and ((last_rsi_3_1h > 65.0) or (last_aroonu_14_1h < 70.0) or (last_stochrsi_k_4h < 60.0))
+      and ((last_rsi_3_1h > 65.0) or (last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_rsi_3_1h > 65.0) or (last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_1h < 70.0) or (last_aroonu_14_15m < 60.0) or (last_aroonu_14_4h < 40.0))
+      and ((last_rsi_3_1h < 90.0) or (last_aroonu_14_1h < 100.0))
+      and ((last_rsi_3_1h < 90.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_rsi_3_4h > 25.0) or (last_rsi_3_1d > 60.0) or (last_aroonu_14_4h < 50.0))
       and ((last_rsi_3_4h > 25.0) or (last_rsi_3_1d > 60.0) or (last_stochrsi_k_15m < 70.0))
+      and ((last_rsi_3_4h > 25.0) or (last_aroonu_14_4h < 50.0) or (last_stochrsi_k_4h < 40.0))
       and ((last_rsi_3_4h > 25.0) or (last_roc_9_1d < 30.0))
+      and ((last_rsi_3_4h > 30.0) or (last_aroonu_14_4h < 70.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_4h > 35.0) or (last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_4h > 40.0) or (last_rsi_3_1d > 60.0) or (last_aroonu_14_1d < 100.0))
       and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_15m < 70.0) or (last_aroonu_14_1d < 90.0))
+      and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_1d < 70.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_1d < 80.0) or (last_roc_9_1d < 10.0))
       and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_1d < 90.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_rsi_3_4h > 40.0) or (last_stochrsi_k_15m < 60.0) or (last_aroonu_14_1d < 90.0))
+      and ((last_rsi_3_4h > 40.0) or (last_stochrsi_k_15m < 60.0) or (last_stochrsi_k_4h < 50.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_15m < 60.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_15m < 60.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_1h < 60.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_4h < 60.0))
-      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_15m < 60.0) or (last_stochrsi_k_1d < 70.0))
+      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_4h > 45.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
+      and ((last_rsi_3_4h > 50.0) or (last_rsi_3_1d > 50.0) or (last_aroonu_14_1h < 80.0))
+      and ((last_rsi_3_4h > 50.0) or (last_rsi_14_4h < 50.0) or (last_aroonu_14_4h < 70.0))
       and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_4h < 70.0) or (last_aroonu_14_1d < 100.0))
+      and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1d < 70.0))
+      and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_4h < 70.0) or (last_stochrsi_k_1d < 60.0))
       and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
+      and ((last_rsi_3_4h > 55.0) or (last_rsi_3_1d > 55.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_4h > 55.0) or (last_rsi_3_1d > 55.0) or (last_stochrsi_k_4h < 60.0))
       and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_15m < 70.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_15m < 70.0) or (last_stochrsi_k_15m < 50.0))
+      and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_4h < 90.0) or (last_roc_9_1d < 5.0))
+      and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_1d < 50.0) or (last_stochrsi_k_1h < 50.0))
       and ((last_rsi_3_4h > 55.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_rsi_3_1d > 65.0) or (last_aroonu_14_15m < 70.0))
+      and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 50.0) or (last_aroonu_14_4h < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 90.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 100.0) or (last_stochrsi_k_15m < 80.0))
+      and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_1h < 70.0) or (last_aroonu_14_4h < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_1h < 70.0))
+      and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_rsi_3_4h > 65.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_15m < 90.0))
+      and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_1h < 90.0))
+      and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_4h < 50.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1d > 40.0) or (last_aroonu_14_1h < 90.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_1d > 40.0) or (last_stochrsi_k_15m < 70.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_1d > 45.0) or (last_aroonu_14_15m < 50.0) or (last_stochrsi_k_1h < 90.0))
-      and ((last_rsi_3_1d > 45.0) or (last_aroonu_14_1h < 80.0) or (last_stochrsi_k_1h < 90.0))
+      and ((last_rsi_3_1d > 45.0) or (last_aroonu_14_4h < 70.0) or (last_aroonu_14_1d < 80.0))
       and ((last_rsi_3_1d > 45.0) or (last_aroonu_14_1d < 70.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1d > 45.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1d > 50.0) or (last_aroonu_14_15m < 60.0) or (last_aroonu_14_1h < 100.0))
-      and ((last_rsi_3_1d > 50.0) or (last_aroonu_14_4h < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_rsi_3_1d > 50.0) or (last_aroonu_14_15m < 60.0) or (last_stochrsi_k_1h < 60.0))
+      and ((last_rsi_3_1d > 50.0) or (last_aroonu_14_1h < 70.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_15m < 90.0) or (last_roc_9_1d < 10.0))
-      and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_rsi_3_1d > 50.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 15.0))
+      and ((last_rsi_3_1d > 55.0) or (last_aroonu_14_4h < 90.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_rsi_3_1d > 55.0) or (last_aroonu_14_1d < 90.0) or (last_stochrsi_k_1h < 60.0))
+      and ((last_rsi_3_1d > 55.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1d > 60.0) or (last_aroonu_14_1h < 80.0) or (last_aroonu_14_1d < 100.0))
       and ((last_rsi_3_1d > 60.0) or (last_stochrsi_k_4h < 60.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_1d > 60.0) or (last_stochrsi_k_4h < 70.0) or (last_roc_9_4h < 15.0))
@@ -51050,53 +51695,84 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_aroonu_14_15m < 50.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_aroonu_14_15m < 60.0) or (last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 60.0))
       and ((last_aroonu_14_15m < 70.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_aroonu_14_15m < 70.0) or (last_aroonu_14_1d < 80.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_aroonu_14_15m < 70.0) or (last_stochrsi_k_15m < 80.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_aroonu_14_15m < 70.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_aroonu_14_15m < 80.0) or (last_aroonu_14_1h < 80.0) or (last_aroonu_14_4h < 80.0))
       and ((last_aroonu_14_15m < 80.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_4h < 10.0))
       and ((last_aroonu_14_15m < 80.0) or (last_aroonu_14_1d < 100.0))
       and ((last_aroonu_14_15m < 80.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_aroonu_14_15m < 80.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_aroonu_14_15m < 80.0) or (last_stochrsi_k_15m < 80.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_15m < 90.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_aroonu_14_15m < 90.0) or (last_aroonu_14_1h < 80.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_aroonu_14_15m < 90.0) or (last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_1h < 100.0))
+      and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_4h < 70.0) or (last_stochrsi_k_15m < 70.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_4h < 100.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_1h < 50.0) or (last_aroonu_14_1d < 70.0) or (last_stochrsi_k_1h < 50.0))
+      and ((last_aroonu_14_1h < 60.0) or (last_aroonu_14_4h < 90.0) or (last_stochrsi_k_1h < 60.0))
+      and ((last_aroonu_14_1h < 70.0) or (last_aroonu_14_4h < 40.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_aroonu_14_1h < 70.0) or (last_aroonu_14_4h < 100.0))
+      and ((last_aroonu_14_1h < 70.0) or (last_aroonu_14_1d < 80.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_aroonu_14_1h < 70.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_1h < 70.0) or (last_stochrsi_k_1h < 60.0) or (last_aroonu_14_1d < 70.0))
       and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_4h < 100.0))
-      and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_1d < 90.0) or (last_stochrsi_k_1h < 80.0))
+      and ((last_aroonu_14_1h < 80.0) or (last_stochrsi_k_4h < 60.0))
       and ((last_aroonu_14_1h < 90.0) or (last_stochrsi_k_1h < 90.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_1h < 90.0) or (last_stochrsi_k_1h < 90.0) or (last_roc_9_1d < 10.0))
       and ((last_aroonu_14_1h < 100.0) or (last_aroonu_14_4h < 90.0))
+      and ((last_aroonu_14_1h < 100.0) or (last_aroonu_14_1d < 70.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_aroonu_14_4h < 70.0) or (last_aroonu_14_1d < 100.0) or (last_roc_9_1d < 20.0))
       and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_4h < 70.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 10.0))
       and ((last_aroonu_14_4h < 80.0) or (last_aroonu_14_1d < 100.0) or (last_roc_9_1d < 10.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1h < 40.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0) or (last_roc_9_4h < 10.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1d < 50.0) or (last_roc_9_1d < 20.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_aroonu_14_1d < 100.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_aroonu_14_4h < 90.0) or (last_aroonu_14_1d < 100.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_aroonu_14_4h < 90.0) or (last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_4h < 50.0))
       and ((last_aroonu_14_4h < 90.0) or (last_roc_9_1d < 30.0))
       and ((last_aroonu_14_4h < 100.0) or (last_aroonu_14_1d < 100.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1h < 90.0))
+      and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1d < 70.0) or (last_stochrsi_k_1h < 70.0) or (last_roc_9_1d < 15.0))
+      and ((last_aroonu_14_1d < 70.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1d < 80.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_1d < 100.0) or (last_stochrsi_k_15m < 90.0))
-      and ((last_aroonu_14_1d < 100.0) or (last_stochrsi_k_1h < 90.0))
-      and ((last_aroonu_14_1d < 100.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_1d < 100.0) or (last_roc_9_4h < 15.0) or (last_roc_9_1d < 50.0))
       # do not buy an overbought top on the bounce
       and ((last_stochrsi_k < 90.0) or (last_rsi_14 < 70.0))
+      and ((last_stochrsi_k_15m < 50.0) or (last_stochrsi_k_4h < 70.0) or (last_roc_9_1d > -10.0))
+      and ((last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_stochrsi_k_15m < 80.0) or (last_stochrsi_k_1h < 80.0) or (last_roc_9_1d < 10.0))
       and ((last_stochrsi_k_15m < 80.0) or (last_aroonu_14_1d < 100.0))
       and ((last_stochrsi_k_15m < 80.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 20.0))
       and ((last_stochrsi_k_15m < 90.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_stochrsi_k_15m < 90.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_stochrsi_k_1h < 40.0) or (last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_stochrsi_k_1h < 50.0) or (last_stochrsi_k_4h < 60.0) or (last_roc_9_1d > -15.0))
+      and ((last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 15.0))
+      and ((last_stochrsi_k_1h < 60.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 50.0) or (last_roc_9_1d > -10.0))
-      and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 90.0))
+      and ((last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 10.0))
       and ((last_stochrsi_k_1h < 80.0) or (last_roc_9_1d > -20.0))
       and ((last_stochrsi_k_1h < 90.0) or (last_roc_9_4h < 15.0))
+      and ((last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 10.0))
       and ((last_stochrsi_k_4h < 50.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 20.0))
+      and ((last_stochrsi_k_4h < 70.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 10.0))
       and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_4h < 15.0))
       and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -15.0))
       and ((last_stochrsi_k_1d < 90.0) or (last_roc_9_4h < 20.0))
@@ -51135,12 +51811,15 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 60.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 90.0) or (last_stochrsi_k_1h < 70.0))
       and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_15m < 70.0) or (last_roc_9_1d > -10.0))
+      and ((last_rsi_3_1h > 45.0) or (last_roc_9_4h < 25.0))
       and ((last_rsi_3_1h > 40.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_1h < 90.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 45.0) or (last_aroonu_14_4h < 70.0) or (last_roc_9_1d > -10.0))
+      and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_4h < 50.0) or (last_roc_9_4h < 25.0))
       and ((last_rsi_3_1h > 45.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_1h < 70.0) or (last_aroonu_14_4h < 70.0))
       and ((last_rsi_3_1h > 55.0) or (last_rsi_3_4h > 60.0) or (last_aroonu_14_4h < 60.0))
+      and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_15m < 70.0) or (last_aroonu_14_4h < 70.0))
       and ((last_rsi_3_1h > 50.0) or (last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_rsi_3_1h > 50.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 30.0))
       and ((last_rsi_3_1h > 55.0) or (last_aroonu_14_4h < 80.0) or (last_aroonu_14_1d < 100.0))
@@ -51152,6 +51831,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h > 10.0) or (last_rsi_3_1d > 40.0) or (last_stochrsi_k_15m < 80.0))
       and ((last_rsi_3_4h > 25.0) or (last_stochrsi_k_4h < 50.0) or (last_roc_9_4h < 10.0))
       and ((last_rsi_3_4h > 25.0) or (last_stochrsi_k_4h < 60.0) or (last_roc_9_1d > -20.0))
+      and ((last_rsi_3_4h > 30.0) or (last_rsi_3_1d > 60.0) or (last_stochrsi_k_1d < 60.0))
+      and ((last_rsi_3_4h > 35.0) or (last_stochrsi_k_15m < 70.0))
+      and ((last_rsi_3_4h > 35.0) or (last_stochrsi_k_4h < 50.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_4h > 35.0) or (last_stochrsi_k_4h < 60.0) or (last_stochrsi_k_1d < 60.0))
       and ((last_rsi_3_4h > 35.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_4h > 40.0) or (last_rsi_3_1d > 40.0) or (last_aroonu_14_15m < 70.0))
       and ((last_rsi_3_4h > 40.0) or (last_rsi_3_1d > 45.0) or (last_aroonu_14_1d < 70.0))
@@ -51164,13 +51847,14 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h > 40.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_15m < 90.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_4h > 45.0) or (last_stochrsi_k_15m < 70.0) or (last_roc_9_1d > -10.0))
-      and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_15m < 80.0) or (last_aroonu_14_4h < 80.0))
-      and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_4h < 70.0))
+      and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_15m < 70.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_15m < 50.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_1h < 90.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_1h < 100.0) or (last_aroonu_14_1d < 80.0))
       and ((last_rsi_3_4h > 60.0) or (last_rsi_3_1d > 60.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 70.0) or (last_aroonu_14_1h < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_4h < 80.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_4h < 70.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_4h > 65.0) or (last_aroonu_14_1h < 70.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_rsi_3_4h > 65.0) or (last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 70.0))
@@ -51197,29 +51881,40 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_aroonu_14_15m < 80.0) or (last_aroonu_14_1h < 100.0))
       and ((last_aroonu_14_15m < 100.0) or (last_aroonu_14_4h < 90.0))
       and ((last_aroonu_14_15m < 100.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1h < 70.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_aroonu_14_1h < 80.0) or (last_aroonu_14_4h < 100.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_aroonu_14_1h < 80.0) or (last_stochrsi_k_4h < 100.0))
       and ((last_aroonu_14_1h < 80.0) or (last_stochrsi_k_4h < 90.0) or (last_roc_9_4h < 10.0))
+      and ((last_aroonu_14_1h < 100.0) or (last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_aroonu_14_1h < 100.0) or (last_aroonu_14_1d < 100.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_15m < 80.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_4h < 80.0) or (last_roc_9_4h < 10.0))
       and ((last_aroonu_14_1h < 100.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 20.0))
       and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_15m < 80.0))
+      and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_4h < 70.0) or (last_roc_9_4h < 25.0))
+      and ((last_aroonu_14_4h < 70.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_aroonu_14_4h < 70.0) or (last_roc_9_1d > -25.0))
       and ((last_aroonu_14_4h < 70.0) or (last_roc_9_1d < 50.0))
       and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0) or (last_roc_9_4h < 10.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -10.0))
       and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 10.0))
       and ((last_aroonu_14_4h < 90.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_4h < 90.0) or (last_roc_9_4h < 10.0))
       and ((last_aroonu_14_4h < 100.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_aroonu_14_1d < 60.0) or (last_stochrsi_k_4h < 90.0))
+      and ((last_aroonu_14_1d < 80.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_stochrsi_k_15m < 60.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_stochrsi_k_15m < 80.0) or (last_stochrsi_k_1d < 70.0))
+      and ((last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 60.0) or (last_roc_9_1d > -20.0))
       and ((last_stochrsi_k_1h < 70.0) or (last_stochrsi_k_4h < 80.0))
       and ((last_stochrsi_k_1h < 80.0) or (last_stochrsi_k_1d < 80.0))
       and ((last_stochrsi_k_1h < 90.0) or (last_roc_9_4h > -20.0))
       and ((last_stochrsi_k_4h < 50.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
       and ((last_stochrsi_k_4h < 70.0) or (last_stochrsi_k_1d < 70.0) or (last_roc_9_1d < 15.0))
+      and ((last_stochrsi_k_4h < 70.0) or (last_roc_9_4h < 25.0))
       and ((last_stochrsi_k_4h < 70.0) or (last_roc_9_1d > -25.0))
-      and ((last_stochrsi_k_4h < 90.0) or (last_stochrsi_k_1d < 80.0))
+      and ((last_stochrsi_k_4h < 80.0) or (last_stochrsi_k_1d < 70.0))
+      and ((last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -10.0))
       and ((last_roc_9_1d > -40.0) or (last_aroonu_14_1h < 90.0))
       and ((last_roc_9_1d > -40.0) or (last_stochrsi_k_1h < 80.0))
       and ((last_roc_9_1d > -25.0) or (last_stochrsi_k_15m < 90.0))
@@ -51339,21 +52034,15 @@ class NostalgiaForInfinityX8(IStrategy):
       stake_currency = self.config["stake_currency"]
       stake_fmt = ".8f" if stake_currency in ("BTC", "ETH", "BNB", "SOL") else ".3f"
       trade_pair = trade.pair
-      trade_leverage = trade.leverage
-      trade_amount = trade.amount
-      trade_stake_amount = trade.stake_amount
       exit_quantity = grind_total_amount
       if not self.is_futures_mode and any(order.safe_fee_base for order in grind_open_orders):
         exit_quantity = sum(order.safe_amount_after_fee for order in grind_open_orders)
-      exit_amount = exit_quantity * exit_rate / trade_leverage
+      exit_quantity = self._v4_grind_quantity(trade, grind_open_orders, exit_quantity)
       if self.is_system_v4_1(trade):
+        exit_amount = exit_quantity * exit_rate / trade.leverage
         ft_exit_amount = self._grind_first_reduction(trade, exit_quantity, exit_rate, min_stake)
       else:
-        if ((current_stake_amount / trade_leverage) - exit_amount) < (min_stake * 1.55):
-          exit_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-        ft_exit_amount = exit_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
-        if exit_amount <= min_stake:
-          return None, None
+        exit_amount, ft_exit_amount = self._v4_reduction(trade, exit_quantity, exit_rate, min_stake)
       if ft_exit_amount > 0.0:
         self.dp.send_msg(
           self.notification_msg(
@@ -51540,10 +52229,11 @@ class NostalgiaForInfinityX8(IStrategy):
       if is_backtest or trade_open_date >= datetime(2024, 4, 16):
         slice_amount /= regular_mode_stake_multipliers[0]
 
-    is_not_trade_max_stake = current_stake_amount < (
-      ((first_filled_entry.safe_filled * first_filled_entry.safe_price) * self.grinding_v1_max_stake)
-      / (grind_mode_stake_multipliers[0] if is_grind_mode else 1.0)
+    grind_cap = ((first_filled_entry.safe_filled * first_filled_entry.safe_price) * self.grinding_v1_max_stake) / (
+      grind_mode_stake_multipliers[0] if is_grind_mode else 1.0
     )
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake = current_stake_amount < grind_cap
 
     grind_1_max_sub_grinds = 0
     grind_1_stakes = scale_stakes_for_min_stake(
@@ -52035,13 +52725,17 @@ class NostalgiaForInfinityX8(IStrategy):
     # Sell remaining if partial fill on exit
     if partial_sell:
       order = filled_exits[-1]
-      sell_amount = order.safe_remaining * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      remaining = self._exit_remainder(trade, order)
+      sell_amount, ft_sell_amount = self._v4_reduction(
+        trade, remaining, exit_rate, min_stake, current_stake_amount=current_stake_amount
+      )
       if sell_amount > min_stake:
+        if ft_sell_amount <= 0.0:
+          return None
         send_msg(
-          f"Exit (remaining) [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {order.safe_remaining} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}%"
+          f"Exit (remaining) [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | "
+          f"Coin amount: {remaining} | Profit (stake): {profit_stake:{stake_fmt}} | "
+          f"Profit: {(profit_ratio * 100.0):.2f}%"
         )
         order_tag = "p"
         if has_order_tags:
@@ -52077,11 +52771,12 @@ class NostalgiaForInfinityX8(IStrategy):
           if is_futures
           else (self.grind_mode_first_entry_profit_threshold_spot + fee_open_rate + fee_close_rate)
         ):
-          sell_amount = first_entry.safe_filled * exit_rate / trade_leverage
-          if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-            sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-          ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+          sell_amount, ft_sell_amount = self._v4_reduction(
+            trade, first_entry.safe_filled, exit_rate, min_stake, current_stake_amount=current_stake_amount
+          )
           if sell_amount > min_stake:
+            if ft_sell_amount <= 0.0:
+              return None
             grind_profit = (exit_rate - first_entry.safe_price) / first_entry.safe_price
             coin_amount = sell_amount / exit_rate
             send_msg(
@@ -52118,11 +52813,12 @@ class NostalgiaForInfinityX8(IStrategy):
             else self.grind_mode_first_entry_stop_threshold_spot
           )
         ):
-          sell_amount = first_entry.safe_filled * exit_rate / trade_leverage
-          if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-            sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-          ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+          sell_amount, ft_sell_amount = self._v4_reduction(
+            trade, first_entry.safe_filled, exit_rate, min_stake, current_stake_amount=current_stake_amount
+          )
           if sell_amount > min_stake:
+            if ft_sell_amount <= 0.0:
+              return None
             grind_profit = (exit_rate - first_entry.safe_price) / first_entry.safe_price
             coin_amount = sell_amount / exit_rate
             send_msg(
@@ -52188,7 +52884,7 @@ class NostalgiaForInfinityX8(IStrategy):
         )
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -52335,7 +53031,7 @@ class NostalgiaForInfinityX8(IStrategy):
         )
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -52474,7 +53170,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -52515,7 +53211,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+      if buy_amount is not None:
         grind_profit = 0.0
         grind_profit_stake = 0.0
         if grind_1_sub_grind_count > 0:
@@ -52652,7 +53349,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -52790,7 +53487,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -52928,7 +53625,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -53074,7 +53771,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and (is_long_grind_entry or gd5_liquidation_rescue_eligible)
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         if gd5_liquidation_rescue_eligible:
           trade.set_custom_data(key="gd5_liquidation_rescue_used", value=True)
@@ -53215,7 +53912,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit < -0.03))
         and is_long_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -53360,7 +54057,7 @@ class NostalgiaForInfinityX8(IStrategy):
           and (last_candle["global_protections_long_dump"] == True)
         )
         and is_long_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54152,7 +54849,8 @@ class NostalgiaForInfinityX8(IStrategy):
           buy_amount = max_stake
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         send_msg(
           notification_msg(
@@ -54193,7 +54891,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54230,7 +54929,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * regular_mode_grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+      if buy_amount is None:
         return None, "", is_derisk
       grind_profit = 0.0
       grind_profit_stake = 0.0
@@ -54355,7 +55055,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_2_stakes[grind_2_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54480,7 +55181,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_3_stakes[grind_3_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54605,7 +55307,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_4_stakes[grind_4_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54730,7 +55433,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_5_stakes[grind_5_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -54855,7 +55559,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_6_stakes[grind_6_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -55191,7 +55896,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount <= max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is not None:
           dp.send_msg(
             self.notification_msg(
               "rebuy",
@@ -55385,7 +56091,8 @@ class NostalgiaForInfinityX8(IStrategy):
           buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
           if buy_amount < (min_stake * 1.5):
             buy_amount = min_stake * 1.5
-          if buy_amount <= max_stake:
+          buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+          if buy_amount is not None:
             if send_notifications:
               dp.send_msg(
                 self.notification_msg(
@@ -55580,7 +56287,8 @@ class NostalgiaForInfinityX8(IStrategy):
             buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
             if buy_amount < (min_stake * 1.5):
               buy_amount = min_stake * 1.5
-            if buy_amount <= max_stake:
+            buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+            if buy_amount is not None:
               if send_notifications:
                 dp.send_msg(
                   self.notification_msg(
@@ -59043,7 +59751,9 @@ class NostalgiaForInfinityX8(IStrategy):
     if is_rebuy_mode:
       slice_amount /= self.rebuy_mode_stake_multiplier
     # not reached the max allowed stake for all grinds
-    is_not_trade_max_stake = (current_stake_amount < (slice_amount * self.grinding_v2_max_stake)) and (
+    grind_cap = slice_amount * self.grinding_v2_max_stake
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake = (current_stake_amount < grind_cap) and (
       num_open_grinds_and_buybacks < self.grinding_v2_max_grinds_and_buybacks
     )
     slice_profit_gt_0_06 = slice_profit > 0.06
@@ -59402,7 +60112,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -59524,7 +60235,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -59646,7 +60358,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -59783,7 +60496,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -59920,7 +60634,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -60053,7 +60768,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "buyback-entry",
@@ -60204,7 +60920,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "buyback-entry",
@@ -60355,7 +61072,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is None:
         return None
       send_msg(
         notification_msg(
@@ -61564,8 +62282,12 @@ class NostalgiaForInfinityX8(IStrategy):
     )
 
     # not reached the max allowed stake for all grinds
-    is_not_trade_max_stake_v3 = current_stake_amount < (slice_amount * self.system_v3_max_stake)
-    is_not_trade_max_stake_v3_1 = current_stake_amount < (slice_amount * self.system_v3_1_max_stake)
+    grind_cap = slice_amount * self.system_v3_max_stake
+    rebuy_cap = slice_amount * self.system_v3_1_max_stake
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    rebuy_room = (rebuy_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake_v3 = current_stake_amount < grind_cap
+    is_not_trade_max_stake_v3_1 = current_stake_amount < rebuy_cap
 
     grind_1_cluster_max_profit_stake = trade.get_custom_data(key="grind_1_cluster_max_profit_stake") or 0.0
     grind_1_cluster_max_profit_rate = trade.get_custom_data(key="grind_1_cluster_max_profit_rate") or 0.0
@@ -61843,7 +62565,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -61955,7 +62678,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -62067,7 +62791,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -62195,7 +62920,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -62326,7 +63052,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)
+      if buy_amount is not None:
         send_msg(
           notification_msg(
             "grinding-entry",
@@ -62438,7 +63165,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * rebuy_stakes[rebuy_sub_grind_count] / trade_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, rebuy_room)
+      if buy_amount is None:
         return None
       send_msg(
         notification_msg(
@@ -63240,6 +63968,7 @@ class NostalgiaForInfinityX8(IStrategy):
     self._grind_entry_tag = ""
 
     is_backtest = self.is_backtest_mode()
+    near_liquidation = is_futures_mode and len(trade.orders) >= 4 and self._liquidation_grind_zone(trade, current_rate)
     # we already waiting for an order to get filled
     if trade.has_open_orders:
       return None
@@ -63282,7 +64011,7 @@ class NostalgiaForInfinityX8(IStrategy):
     if partial_exit is not None and partial_exit.safe_remaining > 0.0:
       partial_exit_tag = partial_exit.ft_order_tag or ""
       if self.is_system_v4_1(trade) and partial_exit_tag.startswith("grind_"):
-        quantity = min(partial_exit.safe_remaining, trade_amount)
+        quantity = min(self._exit_remainder(trade, partial_exit), trade_amount)
         stake = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
         return (-stake, partial_exit_tag) if stake > 0.0 else None
       if partial_exit_tag.partition(" ")[0] in (
@@ -63303,14 +64032,8 @@ class NostalgiaForInfinityX8(IStrategy):
         "grind_5_derisk",
         "partial_exit",
       ):
-        partial_exit_amount = min(partial_exit.safe_remaining, trade_amount)
-        exit_amount = partial_exit_amount * exit_rate / trade_leverage
-        ft_exit_amount = partial_exit_amount * trade_stake_amount / trade_amount
-        remaining_stake = (trade_amount - partial_exit_amount) * exit_rate / trade_leverage
-        partial_exit_min_stake = min_stake or 0.0
-        if exit_amount > partial_exit_min_stake and (
-          remaining_stake == 0.0 or remaining_stake >= partial_exit_min_stake * 1.55
-        ):
+        ft_exit_amount = self._v4_retry_stake(trade, partial_exit, exit_rate, min_stake)
+        if ft_exit_amount > 0.0:
           return -ft_exit_amount, partial_exit_tag
         # Do not clip or enlarge the recovery; leave other position management reachable.
 
@@ -63870,9 +64593,9 @@ class NostalgiaForInfinityX8(IStrategy):
         and is_futures_mode
         and (trade.liquidation_price is not None)
         and (trade.liquidation_price > 0.0)
-        and (trade.liquidation_price * 0.80 < current_rate < trade.liquidation_price)
+        and (trade.liquidation_price * 0.95 < current_rate < trade.liquidation_price)
         and (slice_profit_entry > self.system_v4_grind_5_liquidation_rescue_threshold)
-        and (num_open_grinds_and_buybacks <= 1)
+        and (num_open_grinds_and_buybacks <= 5)
         and (
           trade_stake_amount + max(slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
           <= slice_amount * self.system_v4_grind_5_liquidation_rescue_max_stake / trade_leverage
@@ -63962,11 +64685,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and profit_stake < slice_amount * derisk_1_threshold / trade_leverage
       and not derisk_hold()
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_1_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_1_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -63997,11 +64720,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and profit_stake < slice_amount * derisk_2_threshold / trade_leverage
       and not derisk_hold()
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_2_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_2_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -64030,11 +64753,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and not is_rebuy_mode
       and (force_derisk_3 or (profit_stake < slice_amount * derisk_3_threshold / trade_leverage and not derisk_hold()))
     ):
-      sell_amount = filled_entries[0].safe_filled * derisk_3_stake * exit_rate / trade_leverage
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_sell_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
+      quantity = self._v4_level_quantity(trade, filled_entries[0], derisk_3_stake)
+      sell_amount, ft_sell_amount = self._v4_reduction(trade, quantity, exit_rate, min_stake)
       if sell_amount > min_stake:
+        if ft_sell_amount == 0.0:
+          return None
         grind_profit = 0.0
         if send_notifications:
           send_msg(
@@ -64053,6 +64776,27 @@ class NostalgiaForInfinityX8(IStrategy):
           f"De-risk Level 3 [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}%"
         )
         return -ft_sell_amount, "derisk_level_3"
+
+    if (
+      near_liquidation
+      and is_system_v4
+      and derisk_enable
+      and not is_rebuy_mode
+      and profit_stake < 0.0
+      and trade_stake_amount > 0.80 * (slice_amount / trade_leverage)
+    ):
+      reduction = self._liquidation_grind_derisk(
+        trade,
+        current_time,
+        exit_rate,
+        min_stake,
+        profit_stake,
+        profit_ratio,
+        filled_exits,
+        (grind_1_orders, grind_2_orders, grind_3_orders, grind_4_orders, grind_5_orders),
+      )
+      if reduction is not None:
+        return reduction
 
     exit_latest_grind = has_order_tags and self.system_v4_grind_exit_mode == "latest"
     short_grind_derisk_mode = self.system_v4_grind_derisk_mode if has_order_tags else "all"
@@ -64117,17 +64861,16 @@ class NostalgiaForInfinityX8(IStrategy):
         elif short_grind_derisk_mode == "keep_latest":
           selected_orders = grind_orders[1:]
           grind_amount = sum(order.safe_filled for order in selected_orders)
-      sell_amount = grind_amount * exit_rate / trade_leverage
+      grind_amount = self._v4_grind_quantity(trade, selected_orders, grind_amount)
       if is_system_v4_1:
+        sell_amount = grind_amount * exit_rate / trade_leverage
         ft_amount = self._grind_first_reduction(trade, grind_amount, exit_rate, min_stake)
-        return selected_orders, grind_amount, sell_amount, ft_amount
-      if ((current_stake_amount / trade_leverage) - sell_amount) < (min_stake * 1.55):
-        # Keep native aggregate clipping, but never tag a subset that cannot be ordered in full.
-        if selected_orders is not grind_orders:
-          return selected_orders, grind_amount, 0.0, 0.0
-        sell_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-      ft_amount = sell_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
-      return selected_orders, grind_amount, sell_amount, ft_amount if sell_amount > min_stake else 0.0
+      else:
+        # Never tag a subset that cannot be ordered in full.
+        sell_amount, ft_amount = self._v4_reduction(
+          trade, grind_amount, exit_rate, min_stake, allow_clip=selected_orders is grind_orders
+        )
+      return selected_orders, grind_amount, sell_amount, ft_amount
 
     # Grinding 1
 
@@ -64152,7 +64895,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(slice_amount * grind_1_stakes[grind_1_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, slice_amount, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64192,7 +64938,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_1_use_derisk
       and (grind_1_sub_grind_count > 0)
-      and ((-(exit_rate - grind_1_current_open_rate) / grind_1_current_open_rate) < grind_1_derisk_grinds)
+      and -self._grind_derisk_move(
+        grind_1_orders, exit_rate, grind_1_current_grind_profit_rate, short_grind_derisk_mode
+      )
+      < grind_1_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_1_use_derisk
@@ -64204,13 +64953,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_1_orders, grind_1_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_1_current_open_rate > 0.0:
-          grind_profit = (
-            -((exit_rate - grind_1_current_open_rate) / grind_1_current_open_rate)
-            if grind_1_is_exit_found
-            else profit_ratio
-          )
+        if short_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = -grind_1_current_grind_profit_rate if grind_1_is_exit_found else profit_ratio
+          grind_profit_stake = grind_1_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64222,13 +64969,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_1_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_1_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_1_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_1_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_1_derisk"
         for grind_entry in grind_orders:
@@ -64261,7 +65008,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(slice_amount * grind_2_stakes[grind_2_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, slice_amount, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64301,7 +65051,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_2_use_derisk
       and (grind_2_sub_grind_count > 0)
-      and ((-(exit_rate - grind_2_current_open_rate) / grind_2_current_open_rate) < grind_2_derisk_grinds)
+      and -self._grind_derisk_move(
+        grind_2_orders, exit_rate, grind_2_current_grind_profit_rate, short_grind_derisk_mode
+      )
+      < grind_2_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_2_use_derisk
@@ -64313,13 +65066,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_2_orders, grind_2_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_2_current_open_rate > 0.0:
-          grind_profit = (
-            -((exit_rate - grind_2_current_open_rate) / grind_2_current_open_rate)
-            if grind_2_is_exit_found
-            else profit_ratio
-          )
+        if short_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = -grind_2_current_grind_profit_rate if grind_2_is_exit_found else profit_ratio
+          grind_profit_stake = grind_2_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64331,13 +65082,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_2_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_2_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_2_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_2_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_2_derisk"
         for grind_entry in grind_orders:
@@ -64370,7 +65121,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(slice_amount * grind_3_stakes[grind_3_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, slice_amount, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64410,7 +65164,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_3_use_derisk
       and (grind_3_sub_grind_count > 0)
-      and ((-(exit_rate - grind_3_current_open_rate) / grind_3_current_open_rate) < grind_3_derisk_grinds)
+      and -self._grind_derisk_move(
+        grind_3_orders, exit_rate, grind_3_current_grind_profit_rate, short_grind_derisk_mode
+      )
+      < grind_3_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_3_use_derisk
@@ -64422,13 +65179,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_3_orders, grind_3_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_3_current_open_rate > 0.0:
-          grind_profit = (
-            -((exit_rate - grind_3_current_open_rate) / grind_3_current_open_rate)
-            if grind_3_is_exit_found
-            else profit_ratio
-          )
+        if short_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = -grind_3_current_grind_profit_rate if grind_3_is_exit_found else profit_ratio
+          grind_profit_stake = grind_3_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64440,13 +65195,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_3_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_3_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_3_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_3_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_3_derisk"
         for grind_entry in grind_orders:
@@ -64481,7 +65236,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(slice_amount * grind_4_stakes[grind_4_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, slice_amount, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64521,7 +65279,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_4_use_derisk
       and (grind_4_sub_grind_count > 0)
-      and ((-(exit_rate - grind_4_current_open_rate) / grind_4_current_open_rate) < grind_4_derisk_grinds)
+      and -self._grind_derisk_move(
+        grind_4_orders, exit_rate, grind_4_current_grind_profit_rate, short_grind_derisk_mode
+      )
+      < grind_4_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_4_use_derisk
@@ -64533,13 +65294,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_4_orders, grind_4_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_4_current_open_rate > 0.0:
-          grind_profit = (
-            -((exit_rate - grind_4_current_open_rate) / grind_4_current_open_rate)
-            if grind_4_is_exit_found
-            else profit_ratio
-          )
+        if short_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = -grind_4_current_grind_profit_rate if grind_4_is_exit_found else profit_ratio
+          grind_profit_stake = grind_4_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64551,13 +65310,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_4_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_4_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_4_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_4_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_4_derisk"
         for grind_entry in grind_orders:
@@ -64594,7 +65353,10 @@ class NostalgiaForInfinityX8(IStrategy):
       )
     ):
       buy_amount = max(slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
-      if min_stake <= buy_amount <= max_stake:
+      buy_amount = self._v4_grind_entry_stake(
+        trade, buy_amount, current_entry_rate, min_stake, max_stake, slice_amount, current_stake_amount, is_system_v4_1
+      )
+      if buy_amount is not None:
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64634,7 +65396,10 @@ class NostalgiaForInfinityX8(IStrategy):
     if (
       self.system_v4_grind_5_use_derisk
       and (grind_5_sub_grind_count > 0)
-      and ((-(exit_rate - grind_5_current_open_rate) / grind_5_current_open_rate) < grind_5_derisk_grinds)
+      and -self._grind_derisk_move(
+        grind_5_orders, exit_rate, grind_5_current_grind_profit_rate, short_grind_derisk_mode
+      )
+      < grind_5_derisk_grinds
     ):
       # if (
       #   self.system_v4_grind_5_use_derisk
@@ -64646,13 +65411,11 @@ class NostalgiaForInfinityX8(IStrategy):
         grind_5_orders, grind_5_total_amount
       )
       if ft_sell_amount > 0.0:
-        grind_profit = 0.0
-        if grind_5_current_open_rate > 0.0:
-          grind_profit = (
-            -((exit_rate - grind_5_current_open_rate) / grind_5_current_open_rate)
-            if grind_5_is_exit_found
-            else profit_ratio
-          )
+        if short_grind_derisk_mode == "oldest":
+          grind_profit, grind_profit_stake = self._oldest_grind_profit(trade, grind_orders[0], exit_rate, sell_amount)
+        else:
+          grind_profit = -grind_5_current_grind_profit_rate if grind_5_is_exit_found else profit_ratio
+          grind_profit_stake = grind_5_current_grind_profit_stake
         if send_notifications:
           send_msg(
             notification_msg(
@@ -64664,13 +65427,13 @@ class NostalgiaForInfinityX8(IStrategy):
               profit_stake=profit_stake,
               profit_ratio=profit_ratio,
               stake_currency=stake_currency,
-              grind_profit_stake=grind_5_current_grind_profit_stake,
+              grind_profit_stake=grind_profit_stake,
               grind_profit_pct=grind_profit,
               coin_amount=grind_amount,
             )
           )
         log.info(
-          f"Grinding de-risk (grind_5_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_5_current_grind_profit_stake:{stake_fmt}} {stake_currency})"
+          f"Grinding de-risk (grind_5_derisk) [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Coin amount: {grind_amount} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}% | Grind profit: {(grind_profit * 100.0):.2f}% ({grind_profit_stake:{stake_fmt}} {stake_currency})"
         )
         order_tag = "grind_5_derisk"
         for grind_entry in grind_orders:
@@ -64802,6 +65565,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close > (last_ema_16 * 1.025))
       and ((last_rsi_3_1h < 75.0) or (last_aroonu_14_1d > 30.0))
       and ((last_rsi_3_1h < 65.0) or (last_aroonu_14_1h > 0.0))
+      and ((last_rsi_3_4h < 80.0) or (last_roc_9_1d < 40.0))
+      and ((last_rsi_3_4h > 20.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_aroonu_14_1h > 0.0) or (last_aroonu_14_1d > 0.0))
       and ((last_aroonu_14_1d > 0.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_stochrsi_k_1h > 40.0) or (last_roc_9_1d < 40.0))
@@ -64820,6 +65585,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_ema_12 - last_ema_26) > (last_open * 0.020))
       and ((prev_ema_12 - prev_ema_26) > (last_open / 100.0))
       and (last_close > (last_bbu * 0.990))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g2"
       return True
@@ -64839,11 +65605,18 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close > (last_ema_12 * 1.020))
       and ((last_rsi_3_1h < 85.0) or (last_aroonu_14_4h > 10.0))
       and ((last_rsi_3_1h < 80.0) or (last_rsi_3_1d < 80.0))
+      and ((last_rsi_3_1h < 80.0) or (last_aroonu_14_1h > 20.0))
       and ((last_rsi_3_1h < 80.0) or (last_aroonu_14_1h > 30.0) or (last_roc_9_1d < 20.0))
       and ((last_rsi_3_1h < 80.0) or (last_stochrsi_k_1d > 30.0))
       and ((last_rsi_3_1h < 75.0) or (last_stochrsi_k_1h > 30.0))
+      and ((last_rsi_3_1h < 70.0) or (last_rsi_3_4h < 60.0) or (last_aroonu_14_1d > 50.0))
+      and ((last_rsi_3_1h > 20.0) or (last_stochrsi_k_4h > 20.0))
       and ((last_rsi_3_4h < 70.0) or (last_stochrsi_k_4h > 40.0))
+      and ((last_rsi_3_4h > 25.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_rsi_3_4h > 10.0) or (last_roc_9_1d > -20.0))
+      and ((last_aroonu_14_15m > 0.0) or (last_aroonu_14_1d > 0.0))
       and ((last_stochrsi_k_1h > 40.0) or (last_roc_9_1d < 40.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g3"
       return True
@@ -64861,8 +65634,11 @@ class NostalgiaForInfinityX8(IStrategy):
       # and (last_close < (last_close_min_48 * 1.10))
       and (last_close > (last_ema_26 * 1.030))
       and (last_close > (last_bbu * 1.001))
+      and ((last_rsi_3_1h < 80.0) or (last_aroonu_14_1h > 40.0))
       and ((last_rsi_3_1h < 70.0) or (last_stochrsi_k_4h > 20.0))
+      and ((last_rsi_3_4h < 80.0) or (last_aroonu_14_1d > 0.0))
       and ((last_stochrsi_k_1h > 40.0) or (last_roc_9_1d < 40.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g4"
       return True
@@ -64879,6 +65655,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close > (last_high_max_12_4h * 0.50))
       and (last_close > (last_ema_9 * 1.025))
       and (last_close > (last_ema_20 * 1.030))
+      and ((last_rsi_3_4h > 25.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g5"
       return True
@@ -64894,7 +65672,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close > (last_high_max_12_4h * 0.40))
       and (last_rsi_20 > prev_rsi_20)
       and (last_close > (last_sma_16 * 1.040))
+      and ((last_rsi_3_1h > 10.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_aroonu_14_1d > 0.0) or (last_roc_9_1d > -50.0))
+      and ((last_stochrsi_k_1h > 20.0) or (last_roc_9_1d < 40.0))
     ):
       self._grind_entry_tag = "g6"
       return True
@@ -64942,6 +65722,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_stochrsi_k > 50.0)
       and (last_close > (last_close_min_48 * 1.10))
       and (last_close < (last_close_max_12 * 0.97))
+      and ((last_rsi_3_4h > 25.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_rsi_3_4h > 5.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_4h > 5.0) or (last_stochrsi_k_1h > 10.0))
     ):
       self._grind_entry_tag = "g9"
       return True
@@ -64951,6 +65734,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_3_15m < 80.0)
       and (last_stochrsi_k > 80.0)
       and (last_rsi_14 > (last_rsi_14_1h + 45.0))
+      and ((last_rsi_3_1h > 10.0) or (last_stochrsi_k_4h > 10.0))
+      and ((last_rsi_3_4h > 5.0) or (last_stochrsi_k_4h > 10.0))
     ):
       self._grind_entry_tag = "g10"
       return True
@@ -64962,6 +65747,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_cmf_20 < 0.0)
       and (last_close > (last_sma_30 * 1.035))
       and (last_close > (last_bbu * 1.000))
+      and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_4h < 95.0) or (last_roc_9_1d < 40.0))
+      and ((last_rsi_3_4h < 90.0) or (last_stochrsi_k_1d > 20.0))
       and ((last_rsi_3_4h < 70.0) or (last_stochrsi_k_4h > 20.0))
     ):
       self._grind_entry_tag = "g11"
@@ -64992,9 +65780,12 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_sma_9 < last_sma_21)
       and (last_close > (last_ema_100 * 1.025))
       and ((last_rsi_3_1h < 70.0) or (last_rsi_3_4h < 70.0) or (last_aroonu_14_4h > 30.0))
-      and ((last_rsi_3_4h < 70.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_1h > 20.0) or (last_aroonu_14_4h > 20.0))
+      and ((last_rsi_3_4h < 70.0) or (last_aroonu_14_4h > 40.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h < 60.0) or (last_aroonu_14_4h > 0.0))
       and ((last_rsi_3_4h < 60.0) or (last_roc_9_4h > -30.0))
+      and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_1d > 30.0) or (last_roc_9_1d > -30.0))
       and ((last_aroonu_14_1h > 20.0) or (last_roc_9_1d < 15.0))
     ):
       self._grind_entry_tag = "g13"
@@ -65014,7 +65805,9 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 70.0) or (last_stochrsi_k_4h > 20.0))
       and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_1h > 20.0))
       and ((last_rsi_3_1h < 45.0) or (last_stochrsi_k_1h > 30.0) or (last_stochrsi_k_4h > 30.0))
+      and ((last_rsi_3_4h < 80.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_rsi_3_4h < 70.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_rsi_3_4h > 30.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1d < 75.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_rsi_3_1d < 60.0) or (last_aroonu_14_1d > 20.0))
       and ((last_aroonu_14_1h > 0.0) or (last_aroonu_14_1d > 0.0))
@@ -65032,9 +65825,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_aroonu_14_15m > 70.0)
       and (last_stochrsi_k > 70.0)
       and (last_stochrsi_k_15m > 70.0)
+      and ((last_rsi_3_4h < 70.0) or (last_aroonu_14_4h > 30.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_1h < 70.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_rsi_3_4h < 70.0) or (last_stochrsi_k_4h > 20.0))
       and ((last_rsi_3_1d < 70.0) or (last_stochrsi_k_1d > 20.0))
+      and ((last_stochrsi_k_1h > 50.0) or (last_roc_9_1d < 40.0))
     ):
       self._grind_entry_tag = "g15"
       return True
@@ -65047,6 +65842,8 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_14 > 65.0)
       and (last_close > (last_ema_12 * 1.035))
       and (last_close > (last_bbu * 1.001))
+      and ((last_stochrsi_k_1h > 40.0) or (last_roc_9_1d < 40.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g16"
       return True
@@ -65061,6 +65858,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_close > (last_ema_20 * 1.025))
       and ((last_rsi_3_4h < 80.0) or (last_rsi_3_1d < 55.0) or (last_aroonu_14_1d > 30.0))
       and ((last_aroonu_14_4h > 0.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g17"
       return True
@@ -65074,6 +65872,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_14 > 60.0)
       and (last_close > (last_ema_26 * 1.030))
       and (last_close > (last_bbu * 1.001))
+      and ((last_stochrsi_k_1h > 20.0) or (last_roc_9_1d < 40.0))
     ):
       self._grind_entry_tag = "g18"
       return True
@@ -65107,9 +65906,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 70.0) or (last_aroonu_14_4h > 20.0))
       and ((last_rsi_3_1h < 70.0) or (last_roc_9_4h > -30.0) or (last_roc_9_1d > -30.0))
       and ((last_rsi_3_1h < 50.0) or (last_roc_9_1d > -60.0))
+      and ((last_rsi_3_1h > 25.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_rsi_3_4h < 60.0) or (last_aroonu_14_4h > 10.0))
       and ((last_rsi_3_4h < 55.0) or (last_aroonu_14_4h > 0.0))
       and ((last_rsi_3_4h < 40.0) or (last_roc_9_4h > -40.0))
+      and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_1d > 30.0) or (last_roc_9_1d > -30.0))
       and ((last_rsi_3_1d > 5.0) or (last_aroonu_14_4h > 10.0))
       and ((last_aroonu_14_1h > 20.0) or (last_aroonu_14_1d > 0.0))
       and ((last_aroonu_14_4h > 0.0) or (last_aroonu_14_1d > 0.0))
@@ -65127,6 +65928,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and (last_rsi_14 > 65.0)
       and (last_aroonu_14_15m > 50.0)
       and (last_close > (last_ema_20 * 1.045))
+      and ((last_rsi_3_1h < 70.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_4h < 95.0) or (last_roc_9_1d < 80.0))
+      and ((last_stochrsi_k_1h > 40.0) or (last_roc_9_1d < 40.0))
+      and ((last_stochrsi_k_4h > 10.0) or (last_roc_9_1d < 50.0))
     ):
       self._grind_entry_tag = "g21"
       return True
@@ -65162,8 +65967,15 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 60.0) or (last_rsi_3_1d < 55.0) or (last_aroonu_14_1d > 30.0))
       and ((last_rsi_3_1h < 55.0) or (last_rsi_3_1d < 55.0) or (last_aroonu_14_1h > 20.0))
       and ((last_rsi_3_1h < 40.0) or (last_stochrsi_k_1h > 30.0) or (last_stochrsi_k_4h > 20.0))
+      and ((last_rsi_3_1h > 20.0) or (last_stochrsi_k_1d > 20.0))
+      and ((last_rsi_3_1h > 10.0) or (last_stochrsi_k_1h > 20.0))
+      and ((last_rsi_3_1h > 10.0) or (last_stochrsi_k_4h > 20.0))
+      and ((last_rsi_3_1h > 15.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_rsi_3_4h < 60.0) or (last_stochrsi_k_1d > 20.0) or (last_roc_9_1d > -15.0))
+      and ((last_rsi_3_4h > 40.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_4h < 50.0) or (last_aroonu_14_1h > 0.0))
+      and ((last_rsi_3_4h > 25.0) or (last_stochrsi_k_4h > 20.0))
+      and ((last_rsi_3_4h > 15.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_rsi_3_1d < 90.0) or (last_aroonu_14_1d > 30.0))
       and ((last_rsi_3_1d < 90.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_1d < 85.0) or (last_aroonu_14_1h > 30.0))
@@ -65179,12 +65991,14 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1d < 55.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_rsi_3_1d < 50.0) or (last_aroonu_14_15m > 0.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_1d < 35.0) or (last_aroonu_14_1h > 30.0) or (last_aroonu_14_1d > 10.0))
+      and ((last_rsi_3_1d > 20.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_aroonu_14_15m > 30.0) or (last_aroonu_14_1h > 0.0))
       and ((last_aroonu_14_15m > 20.0) or (last_stochrsi_k_15m > 20.0))
       and ((last_aroonu_14_15m > 10.0) or (last_stochrsi_k_1d > 30.0))
       and ((last_aroonu_14_15m > 0.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_aroonu_14_15m > 0.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_aroonu_14_1h > 20.0) or (last_stochrsi_k_1h > 20.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_aroonu_14_1h > 0.0) or (last_roc_9_1d < 20.0))
       and ((last_aroonu_14_1h > 0.0) or (last_stochrsi_k_1d > 20.0))
       and ((last_aroonu_14_1h > 50.0) or (last_aroonu_14_1d > 10.0) or (last_roc_9_1d > -15.0))
       and ((last_stochrsi_k_1h > 50.0) or (last_roc_9_1d < 40.0))
@@ -65217,15 +66031,20 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 55.0) or (last_aroonu_14_4h > 20.0))
       and ((last_rsi_3_1h < 35.0) or (last_aroonu_14_15m > 40.0) or (last_stochrsi_k_4h > 20.0))
       and ((last_rsi_3_1h < 35.0) or (last_stochrsi_k_15m > 40.0) or (last_stochrsi_k_4h > 20.0))
+      and ((last_rsi_3_1h > 10.0) or (last_stochrsi_k_1d > 30.0))
       and ((last_rsi_3_4h < 60.0) or (last_stochrsi_k_15m > 10.0))
       and ((last_rsi_3_4h < 50.0) or (last_aroonu_14_4h > 30.0))
       and ((last_rsi_3_4h < 40.0) or (last_aroonu_14_4h > 20.0))
+      and ((last_rsi_3_4h > 25.0) or (last_aroonu_14_1h > 30.0) or (last_aroonu_14_4h > 30.0))
+      and ((last_rsi_3_4h > 25.0) or (last_stochrsi_k_4h > 30.0) or (last_stochrsi_k_1d > 30.0))
+      and ((last_rsi_3_4h > 20.0) or (last_stochrsi_k_1d > 10.0))
       and ((last_rsi_3_1d < 85.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_rsi_3_1d < 70.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1d < 70.0) or (last_aroonu_14_4h > 0.0))
       and ((last_rsi_3_1d < 60.0) or (last_aroonu_14_15m > 20.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1d < 50.0) or (last_stochrsi_k_1h > 20.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_rsi_3_1d < 45.0) or (last_aroonu_14_15m > 0.0) or (last_stochrsi_k_15m > 10.0))
+      and ((last_rsi_3_1d > 30.0) or (last_aroonu_14_1h > 30.0))
       and ((last_aroonu_14_15m > 40.0) or (last_stochrsi_k_1h > 30.0) or (last_stochrsi_k_4h > 40.0))
       and ((last_aroonu_14_15m > 20.0) or (last_aroonu_14_1h > 0.0) or (last_roc_9_1d > -10.0))
       and ((last_aroonu_14_15m > 10.0) or (last_stochrsi_k_4h > 10.0))
@@ -65297,6 +66116,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_15m > 30.0))
       and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_4h > 30.0) or (last_roc_9_1d < 10.0))
       and ((last_rsi_3_1h < 60.0) or (last_aroonu_14_1d > 0.0) or (last_roc_9_1d > -20.0))
       and ((last_rsi_3_1h < 60.0) or (last_stochrsi_k_1d > 20.0) or (last_roc_9_1d > -50.0))
       and ((last_rsi_3_1h < 65.0) or (last_rsi_3_4h < 50.0) or (last_stochrsi_k_4h > 20.0))
@@ -65324,11 +66144,21 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 40.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1h < 40.0) or (last_aroonu_14_1d > 10.0) or (last_roc_9_4h > -10.0))
       and ((last_rsi_3_1h < 40.0) or (last_stochrsi_k_1h > 40.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_rsi_3_1h > 40.0) or (last_rsi_3_1d > 40.0) or (last_aroonu_14_4h > 10.0))
+      and ((last_rsi_3_1h > 40.0) or (last_aroonu_14_1d > 10.0) or (last_roc_9_1d > -10.0))
+      and ((last_rsi_3_1h > 35.0) or (last_rsi_3_1d > 35.0) or (last_aroonu_14_4h > 10.0))
       and ((last_rsi_3_1h < 35.0) or (last_aroonu_14_15m > 30.0) or (last_aroonu_14_1h > 0.0))
       and ((last_rsi_3_1h < 35.0) or (last_aroonu_14_1h > 30.0) or (last_aroonu_14_1d > 10.0))
       and ((last_rsi_3_1h < 35.0) or (last_aroonu_14_1h > 30.0) or (last_stochrsi_k_15m > 30.0))
       and ((last_rsi_3_1h < 35.0) or (last_aroonu_14_1h > 30.0) or (last_stochrsi_k_4h > 40.0))
+      and ((last_rsi_3_1h > 35.0) or (last_aroonu_14_1h > 20.0) or (last_aroonu_14_1d > 20.0))
+      and ((last_rsi_3_1h > 30.0) or (last_rsi_3_4h > 45.0) or (last_aroonu_14_1d > 20.0))
+      and ((last_rsi_3_1h > 30.0) or (last_aroonu_14_4h > 0.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_rsi_3_1h > 30.0) or (last_stochrsi_k_4h > 30.0) or (last_stochrsi_k_1d > 30.0))
+      and ((last_rsi_3_1h > 25.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_rsi_3_1h > 20.0) or (last_rsi_3_4h > 35.0) or (last_stochrsi_k_1d > 30.0))
       and ((last_rsi_3_1h > 20.0) or (last_aroonu_14_4h > 20.0) or (last_aroonu_14_1d > 20.0))
+      and ((last_rsi_3_1h > 15.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_4h < 75.0) or (last_rsi_3_1d < 40.0) or (last_aroonu_14_4h > 50.0))
       and ((last_rsi_3_4h < 75.0) or (last_rsi_3_1d < 40.0) or (last_stochrsi_k_15m > 30.0))
       and ((last_rsi_3_4h < 75.0) or (last_roc_9_1d > -30.0))
@@ -65346,6 +66176,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h < 55.0) or (last_rsi_3_1d < 55.0) or (last_stochrsi_k_4h > 40.0))
       and ((last_rsi_3_4h < 45.0) or (last_aroonu_14_15m > 30.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_4h < 45.0) or (last_stochrsi_k_15m > 10.0))
+      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_1d > 20.0) or (last_stochrsi_k_1h > 40.0))
       and ((last_rsi_3_4h < 40.0) or (last_rsi_3_1d < 35.0) or (last_aroonu_14_15m > 30.0))
       and ((last_rsi_3_4h > 40.0) or (last_rsi_3_1d > 35.0) or (last_stochrsi_k_4h > 20.0))
       and ((last_rsi_3_4h < 40.0) or (last_aroonu_14_15m > 10.0) or (last_stochrsi_k_15m > 10.0))
@@ -65353,7 +66184,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h < 40.0) or (last_stochrsi_k_15m > 30.0) or (last_stochrsi_k_1h > 30.0))
       and ((last_rsi_3_4h < 40.0) or (last_stochrsi_k_1h > 10.0))
       and ((last_rsi_3_4h < 40.0) or (last_stochrsi_k_4h > 60.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_rsi_3_4h > 20.0) or (last_stochrsi_k_4h > 40.0))
+      and ((last_rsi_3_4h > 35.0) or (last_rsi_3_1d > 35.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_4h > 10.0))
+      and ((last_rsi_3_4h > 30.0) or (last_stochrsi_k_1d > 10.0))
       and ((last_rsi_3_4h > 15.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_rsi_3_1d < 70.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_rsi_3_1d < 65.0) or (last_stochrsi_k_15m > 10.0))
@@ -65373,6 +66207,13 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1d < 40.0) or (last_aroonu_14_1h > 20.0) or (last_aroonu_14_1d > 0.0))
       and ((last_rsi_3_1d < 40.0) or (last_stochrsi_k_4h > 40.0) or (last_roc_9_1d > -15.0))
       and ((last_rsi_3_1d < 40.0) or (last_stochrsi_k_4h > 30.0) or (last_roc_9_4h > -15.0))
+      and ((last_rsi_3_1d > 35.0) or (last_aroonu_14_4h > 0.0))
+      and ((last_rsi_3_1d > 35.0) or (last_aroonu_14_4h > 40.0) or (last_stochrsi_k_1d > 30.0))
+      and ((last_rsi_3_1d > 35.0) or (last_stochrsi_k_1d > 10.0))
+      and ((last_rsi_3_1d > 30.0) or (last_aroonu_14_1h > 20.0) or (last_aroonu_14_4h > 20.0))
+      and ((last_rsi_3_1d > 25.0) or (last_stochrsi_k_1d > 20.0) or (last_roc_9_1d > -20.0))
+      and ((last_rsi_3_1d > 20.0) or (last_aroonu_14_1d > 0.0))
+      and ((last_rsi_3_1d > 10.0) or (last_aroonu_14_1h > 30.0) or (last_stochrsi_k_1d > 10.0))
       and ((last_rsi_14_1h > 30.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_cmf_20_1h < 0.40) or (last_aroonu_14_15m > 50.0))
       and ((last_aroonu_14_15m > 50.0) or (last_stochrsi_k_1h > 10.0))
@@ -65398,6 +66239,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_aroonu_14_1h > 20.0) or (last_aroonu_14_1d > 10.0) or (last_stochrsi_k_1h > 20.0))
       and ((last_aroonu_14_1h > 10.0) or (last_aroonu_14_1d > 10.0))
       and ((last_aroonu_14_1h > 10.0) or (last_stochrsi_k_4h > 10.0))
+      and ((last_aroonu_14_1h > 10.0) or (last_stochrsi_k_1d > 30.0))
       and ((last_aroonu_14_1h > 10.0) or (last_stochrsi_k_1h > 10.0) or (last_roc_9_1d > -10.0))
       and ((last_aroonu_14_1h > 0.0) or (last_aroonu_14_4h > 10.0))
       and ((last_aroonu_14_1h > 0.0) or (last_stochrsi_k_1h > 20.0))
@@ -65454,7 +66296,10 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_15m < 80.0) or (last_stochrsi_k_4h > 10.0))
       and ((last_rsi_3_1h < 85.0) or (last_aroonu_14_4h > 30.0))
       and ((last_rsi_3_1h < 80.0) or (last_rsi_3_4h < 80.0) or (last_aroonu_14_1d > 10.0))
+      and ((last_rsi_3_1h < 80.0) or (last_rsi_3_4h < 70.0) or (last_stochrsi_k_4h > 40.0))
       and ((last_rsi_3_1h < 80.0) or (last_stochrsi_k_1h > 20.0))
+      and ((last_rsi_3_1h < 80.0) or (last_stochrsi_k_4h > 30.0))
+      and ((last_rsi_3_1h < 80.0) or (last_roc_9_4h < 10.0))
       and ((last_rsi_3_1h < 70.0) or (last_stochrsi_k_1d > 10.0) or (last_roc_9_1d > -10.0))
       and ((last_rsi_3_1h < 70.0) or (last_rsi_3_1d < 70.0) or (last_stochrsi_k_1h > 30.0))
       and ((last_rsi_3_1h < 65.0) or (last_aroonu_14_1h > 30.0))
@@ -65477,9 +66322,11 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1h < 40.0) or (last_rsi_3_1d < 40.0) or (last_aroonu_14_1h > 20.0))
       and ((last_rsi_3_1h < 40.0) or (last_stochrsi_k_4h > 30.0) or (last_stochrsi_k_1d > 20.0))
       and ((last_rsi_3_1h < 40.0) or (last_stochrsi_k_4h > 20.0) or (last_roc_9_4h > -10.0))
+      and ((last_rsi_3_1h > 25.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_4h < 90.0) or (last_rsi_3_1d < 60.0) or (last_stochrsi_k_15m > 20.0))
       and ((last_rsi_3_4h < 75.0) or (last_stochrsi_k_4h > 50.0) or (last_roc_9_4h > -10.0))
       and ((last_rsi_3_4h < 75.0) or (last_stochrsi_k_4h > 40.0) or (last_roc_9_1d < 20.0))
+      and ((last_rsi_3_4h < 70.0) or (last_stochrsi_k_15m > 20.0) or (last_stochrsi_k_4h > 40.0))
       and ((last_rsi_3_4h < 65.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_4h < 60.0) or (last_rsi_3_1d < 60.0) or (last_aroonu_14_15m > 30.0))
       and ((last_rsi_3_4h < 60.0) or (last_rsi_3_1d < 55.0) or (last_aroonu_14_1d > 30.0))
@@ -65514,6 +66361,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_1d < 60.0) or (last_aroonu_14_1h > 10.0) or (last_aroonu_14_4h > 0.0))
       and ((last_rsi_3_1d < 50.0) or (last_stochrsi_k_1h > 10.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_rsi_3_1d < 50.0) or (last_stochrsi_k_4h > 10.0) or (last_stochrsi_k_1d > 30.0))
+      and ((last_rsi_3_1d > 20.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_aroonu_14_15m > 30.0) or (last_aroonu_14_1h > 0.0) or (last_stochrsi_k_1d > 20.0))
       and ((last_aroonu_14_15m > 30.0) or (last_aroonu_14_4h > 30.0) or (last_roc_9_4h > -10.0))
       and ((last_aroonu_14_15m > 20.0) or (last_stochrsi_k_15m > 30.0))
@@ -65544,6 +66392,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_stochrsi_k_4h > 30.0) or (last_roc_9_1d < 25.0))
       and ((last_roc_9_1d < 40.0) or (last_aroonu_14_1h > 10.0))
       and ((last_roc_9_1d < 40.0) or (last_stochrsi_k_1h > 20.0))
+      and ((last_roc_9_1d > 30.0) or (last_stochrsi_k_4h > 30.0))
       and ((last_roc_9_1d < 25.0) or (last_stochrsi_k_15m > 10.0))
       and ((last_roc_9_1d < 25.0) or (last_aroonu_14_4h > 20.0))
       and ((last_roc_9_1d < 15.0) or (last_stochrsi_k_4h > 20.0))
@@ -65653,18 +66502,12 @@ class NostalgiaForInfinityX8(IStrategy):
       stake_currency = self.config["stake_currency"]
       stake_fmt = ".8f" if stake_currency in ("BTC", "ETH", "BNB", "SOL") else ".3f"
       trade_pair = trade.pair
-      trade_leverage = trade.leverage
-      trade_amount = trade.amount
-      trade_stake_amount = trade.stake_amount
-      exit_amount = grind_total_amount * exit_rate / trade_leverage
+      grind_total_amount = self._v4_grind_quantity(trade, grind_open_orders, grind_total_amount)
       if self.is_system_v4_1(trade):
+        exit_amount = grind_total_amount * exit_rate / trade.leverage
         ft_exit_amount = self._grind_first_reduction(trade, grind_total_amount, exit_rate, min_stake)
       else:
-        if ((current_stake_amount / trade_leverage) - exit_amount) < (min_stake * 1.55):
-          exit_amount = (trade_amount * exit_rate / trade_leverage) - (min_stake * 1.55)
-        ft_exit_amount = exit_amount * trade_leverage * (trade_stake_amount / trade_amount) / exit_rate
-        if exit_amount <= min_stake:
-          return None, None
+        exit_amount, ft_exit_amount = self._v4_reduction(trade, grind_total_amount, exit_rate, min_stake)
       if ft_exit_amount > 0.0:
         self.dp.send_msg(
           self.notification_msg(
@@ -65851,10 +66694,11 @@ class NostalgiaForInfinityX8(IStrategy):
       if is_backtest or trade_open_date >= datetime(2024, 4, 16):
         slice_amount /= regular_mode_stake_multipliers[0]
 
-    is_not_trade_max_stake = current_stake_amount < (
-      ((first_filled_entry.safe_filled * first_filled_entry.safe_price) * self.grinding_v1_max_stake)
-      / (grind_mode_stake_multipliers[0] if is_grind_mode else 1.0)
+    grind_cap = ((first_filled_entry.safe_filled * first_filled_entry.safe_price) * self.grinding_v1_max_stake) / (
+      grind_mode_stake_multipliers[0] if is_grind_mode else 1.0
     )
+    grind_room = (grind_cap - current_stake_amount) / trade_leverage
+    is_not_trade_max_stake = current_stake_amount < grind_cap
 
     grind_1_max_sub_grinds = 0
     grind_1_stakes = scale_stakes_for_min_stake(
@@ -66484,7 +67328,7 @@ class NostalgiaForInfinityX8(IStrategy):
         )
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -66629,7 +67473,7 @@ class NostalgiaForInfinityX8(IStrategy):
         )
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -66766,7 +67610,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -66807,7 +67651,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount <= max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+      if buy_amount is not None:
         grind_profit = 0.0
         grind_profit_stake = 0.0
         if grind_1_sub_grind_count > 0:
@@ -66942,7 +67787,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -67078,7 +67923,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -67214,7 +68059,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -67358,7 +68203,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and (is_short_grind_entry or gd5_liquidation_rescue_eligible)
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         if gd5_liquidation_rescue_eligible:
           trade.set_custom_data(key="gd5_liquidation_rescue_used", value=True)
@@ -67497,7 +68342,7 @@ class NostalgiaForInfinityX8(IStrategy):
         # and ((num_open_grinds == 0) or (slice_profit > 0.03))
         and is_short_grind_entry
         and is_not_trade_max_stake
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake, grind_room)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -67640,7 +68485,7 @@ class NostalgiaForInfinityX8(IStrategy):
           and (last_candle["global_protections_short_dump"] == True)
         )
         and is_short_grind_entry
-        and buy_amount <= max_stake
+        and (buy_amount := self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)) is not None
       ):
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -68358,7 +69203,8 @@ class NostalgiaForInfinityX8(IStrategy):
           buy_amount = max_stake
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         send_msg(
           notification_msg(
@@ -68399,7 +69245,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -68436,7 +69283,8 @@ class NostalgiaForInfinityX8(IStrategy):
       buy_amount = slice_amount * regular_mode_grind_1_stakes[grind_1_sub_grind_count] / stake_scale_leverage
       if buy_amount < (min_stake * 1.5):
         buy_amount = min_stake * 1.5
-      if buy_amount > max_stake:
+      buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+      if buy_amount is None:
         return None, "", is_derisk
       grind_profit = 0.0
       grind_profit_stake = 0.0
@@ -68561,7 +69409,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_2_stakes[grind_2_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -68686,7 +69535,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_3_stakes[grind_3_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -68811,7 +69661,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_4_stakes[grind_4_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -68936,7 +69787,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_5_stakes[grind_5_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -69061,7 +69913,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * regular_mode_grind_6_stakes[grind_6_sub_grind_count] / stake_scale_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount > max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is None:
           return None, "", is_derisk
         grind_profit = 0.0
         grind_profit_stake = 0.0
@@ -69387,7 +70240,8 @@ class NostalgiaForInfinityX8(IStrategy):
         buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
         if buy_amount < (min_stake * 1.5):
           buy_amount = min_stake * 1.5
-        if buy_amount <= max_stake:
+        buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+        if buy_amount is not None:
           dp.send_msg(
             self.notification_msg(
               "rebuy",
@@ -69575,7 +70429,8 @@ class NostalgiaForInfinityX8(IStrategy):
           buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
           if buy_amount < (min_stake * 1.5):
             buy_amount = min_stake * 1.5
-          if buy_amount <= max_stake:
+          buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+          if buy_amount is not None:
             stake_currency = config["stake_currency"]
             stake_fmt = ".8f" if stake_currency in ("BTC", "ETH", "BNB", "SOL") else ".3f"
             send_notifications = not self.is_backtest_mode()
@@ -69769,7 +70624,8 @@ class NostalgiaForInfinityX8(IStrategy):
             buy_amount = slice_amount * rebuy_mode_stakes[sub_grind_count] / trade_leverage
             if buy_amount < (min_stake * 1.5):
               buy_amount = min_stake * 1.5
-            if buy_amount <= max_stake:
+            buy_amount = self._entry_stake(trade, buy_amount, current_entry_rate, max_stake)
+            if buy_amount is not None:
               stake_currency = config["stake_currency"]
               stake_fmt = ".8f" if stake_currency in ("BTC", "ETH", "BNB", "SOL") else ".3f"
               send_notifications = not self.is_backtest_mode()
